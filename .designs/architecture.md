@@ -49,7 +49,7 @@ cross-component boundary.
 | `notifications/`, `messaging/`, `gateway/` | Logical-route outbox, platform-neutral inbox/delivery, persistent conversation coordination, recovery, health, audit, and retention. |
 | `installation.py` | Host-local bootstrap identity, operation locking, compatibility gating, atomic manifest transitions, minimal initialization, and guarded private-data lifecycle. |
 | `upgrades/` | Release resolution, migration planning, targeted backup, uv handoff, recovery orchestration, and lifecycle reporting; never subsystem schema implementation. |
-| `config.py`, `project_scope.py`, `attachments.py`, `tool_contracts.py`, `owned_operation.py` | Shared boundary utilities; they do not own user workflows or subsystem persistence. |
+| `config.py`, `project_scope.py`, `attachments.py`, `tool_contracts.py`, `tool_schemas.py`, `owned_operation.py` | Shared boundary utilities; they do not own user workflows or subsystem persistence. |
 
 ## Dependency boundaries
 
@@ -226,6 +226,22 @@ retain authority; quoted runtime activity grants none. Context inspection and li
 account for this data. Each assembly refreshes the clock and current context sources;
 cache reuse never freezes memory, skills, policy, or time. Runtime data is not added
 to canonical session history or Claude Code's conversation replay digest.
+
+Ordinary agent instructions consist of a common core and stable capability-specific
+sections. Selection follows the runtime's eligible tool surface, including tools
+available through schema loading, rather than only the currently advertised schemas.
+Loading a tool therefore does not toggle its instruction section. Gateway delegation
+guidance remains distinct from direct browser-operation guidance. Context inspection,
+image admission, and compaction projections use the same selection as execution.
+Instruction disclosure never grants tool access or changes permission checks.
+
+Tool schema generation may reuse bounded, process-local immutable JSON for standard
+Pydantic models whose schema inputs can be fully inspected. Keys reflect current
+core schemas and model configuration, including nested models. Opaque custom hooks
+and unsupported schema inputs use ordinary generation. Every consumer receives an
+independent schema object; caching never retains tool instances, permission decisions,
+credentials, or session resources. Tool metadata and contract digests still reflect
+the current declarations.
 
 Memory reads validate scoped note freshness across runtimes and retain cached bodies
 only while file identity is unchanged. Recall applies exact profile, slug, type, and

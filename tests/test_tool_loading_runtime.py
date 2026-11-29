@@ -102,6 +102,17 @@ async def test_gateway_loader_is_scoped_and_resets_across_runtime_reconstruction
         settings, provider_factory=lambda _name, _settings: first_provider
     ).process(first.id)
     initial, rejected, loaded, completed = first_provider.requests
+    instructions = "\n".join(
+        part.text
+        for message in initial.messages
+        if message.role == "system"
+        for part in message.content
+        if isinstance(part, TextPart)
+    )
+    assert "Browser task guidance:" not in instructions
+    assert "Protected-value guidance:" not in instructions
+    assert "foreground gateway does not directly own a browser" in instructions
+    assert "delegate browser" in instructions
     assert "delegate_task" in {tool.name for tool in initial.tools}
     assert "list_dir" not in {tool.name for tool in initial.tools}
     assert rejected.tools == initial.tools

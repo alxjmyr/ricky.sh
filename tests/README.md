@@ -222,6 +222,15 @@ resume deltas. Adapter image tests cover the runtime suffix with materialized me
 Gateway conversation tests verify stable instructions and session affinity across
 runtime reconstruction while the inbound identity remains fresh. These are payload
 checks; they do not measure provider cache hits or model quality.
+`test_agent_prompts.py` covers browser/protected-value instruction selection and
+accounting from eligible capabilities without advertising additional tools.
+`test_tool_loading.py` retains these instructions across schema loading and turn
+reset; provider-wire and gateway runtime tests preserve stable prefixes and
+delegation guidance without implying direct browser authority.
+`test_tool_schema_cache.py` checks bounded schema reuse, nested mutation isolation,
+live model/configuration invalidation, custom-hook fallback, and preservation of
+tool instances, profile-specific permission arguments, and contract digests.
+Runtime and provider tests continue to own lifecycle and wire-format coverage.
 
 `test_tool_loading.py` owns batched schema loading, same-response rejection,
 argument and permission enforcement, cancellation, concurrent session isolation,

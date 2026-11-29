@@ -163,6 +163,7 @@ class AgentLoop:
         return build_context_report(
             session,
             self._registry_for(session),
+            eligible_registry=self._eligible_registry_for(session),
             cwd=self._cwd,
             skill_registry=self._skill_registry,
             memory=self._memory,
@@ -196,6 +197,7 @@ class AgentLoop:
         assembly = assemble_context(
             session,
             self._registry_for(session),
+            eligible_registry=self._eligible_registry_for(session),
             turn_id="image_preflight",
             iteration=1,
             user_input=user_input,
@@ -219,6 +221,7 @@ class AgentLoop:
             minimum = assemble_context(
                 minimum_session,
                 self._registry_for(session),
+                eligible_registry=self._eligible_registry_for(session),
                 turn_id="image_preflight_minimum",
                 iteration=1,
                 user_input=user_input,
@@ -337,6 +340,7 @@ class AgentLoop:
                 context_reporter=lambda candidate: build_context_report(
                     candidate,
                     self._registry_for(candidate),
+                    eligible_registry=self._eligible_registry_for(candidate),
                     cwd=self._cwd,
                     skill_registry=self._skill_registry,
                     memory=self._memory,
@@ -408,6 +412,7 @@ class AgentLoop:
                 assemble = partial(
                     assemble_context,
                     registry=iteration_registry,
+                    eligible_registry=self._eligible_registry_for(session),
                     turn_id=turn_id,
                     iteration=iterations,
                     user_input=user_message_pending,

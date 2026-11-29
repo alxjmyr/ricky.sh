@@ -22,7 +22,7 @@ from ricky.agent.context_types import (
     SessionModelContext,
 )
 from ricky.agent.events import ContextAssembledEvent
-from ricky.agent.prompts import SYSTEM_PROMPT_V1
+from ricky.agent.prompts import SYSTEM_PROMPT_V1, capability_guidance
 from ricky.agent.session import AgentSession
 from ricky.config import ContextSettings
 from ricky.llm import (
@@ -139,6 +139,7 @@ def assemble_context(
     turn_id: str,
     iteration: int,
     user_input: str | UserContent | None = None,
+    eligible_registry: ToolRegistry | None = None,
     cwd: Path | None = None,
     skill_registry: SkillRegistry | None = None,
     memory: MemoryStore | None = None,
@@ -153,6 +154,7 @@ def assemble_context(
     request, report = _build_context(
         session,
         registry,
+        eligible_registry=eligible_registry,
         user_input=user_input,
         cwd=cwd,
         skill_registry=skill_registry,
@@ -177,6 +179,7 @@ def inspect_context(
     session: AgentSession,
     registry: ToolRegistry,
     *,
+    eligible_registry: ToolRegistry | None = None,
     cwd: Path | None = None,
     skill_registry: SkillRegistry | None = None,
     memory: MemoryStore | None = None,
@@ -190,6 +193,7 @@ def inspect_context(
     _, report = _build_context(
         session,
         registry,
+        eligible_registry=eligible_registry,
         user_input=None,
         cwd=cwd,
         skill_registry=skill_registry,
@@ -318,6 +322,7 @@ def _build_context(
     session: AgentSession,
     registry: ToolRegistry,
     *,
+    eligible_registry: ToolRegistry | None,
     user_input: str | UserContent | None,
     cwd: Path | None,
     skill_registry: SkillRegistry | None,
@@ -332,6 +337,7 @@ def _build_context(
     collected = _collect_context(
         session,
         registry,
+        eligible_registry=eligible_registry,
         user_input=user_input,
         cwd=cwd,
         skill_registry=skill_registry,
@@ -367,6 +373,7 @@ def _collect_context(
     session: AgentSession,
     registry: ToolRegistry,
     *,
+    eligible_registry: ToolRegistry | None,
     user_input: str | UserContent | None,
     cwd: Path | None,
     skill_registry: SkillRegistry | None,
@@ -435,6 +442,14 @@ def _collect_context(
     contributions = [
         ("base_system_prompt", _part_chars(messages[0].content[0]), 1),
     ]
+
+    # The advertised registry may contain only this turn's loaded schemas.
+    # Instructions follow the eligible surface and stay stable across loading.
+    instruction_registry = eligible_registry if eligible_registry is not None else registry
+    for name, text in capability_guidance([tool.name for tool in instruction_registry.tools()]):
+        message = Message.text("system", text)
+        messages.append(message)
+        contributions.append((name, _part_chars(message.content[0]), 1))
 
     if memory is not None:
         memory_text = memory.render_index(memory.index_char_limit)

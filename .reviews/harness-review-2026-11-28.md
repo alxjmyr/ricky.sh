@@ -9,11 +9,13 @@ regression coverage mapped in `tests/README.md`.
 
 [Workflow saving](/home/alex/Developer/ricky.sh/src/ricky/workflows/run_store.py:54) also deep-copies and serializes the full run at each checkpoint, including preallocated foreach state. Aggregate bytes can grow quadratically with collection size. Instrument count/bytes/time before coalescing adjacent pure scheduling transitions. Preserve every pre-dispatch, receipt, and cancellation checkpoint; incremental journal redesign should follow evidence and approval.
 
-### O5 Make instructions proportional to eligible capabilities
+### O5 Evaluate capability-specific instruction quality
 
-The fixed system template measured **8,332 characters**, including **2,815 characters of unconditional browser/protected-value guidance**. [Assembly](/home/alex/Developer/ricky.sh/src/ricky/agent/context.py:364) includes it even when direct browser tools are absent.
-
-Experiment with stable capability-specific sections while retaining general authority, evidence, and delegation guidance where needed. Compare non-browser and browser tasks for success, inappropriate handoffs, tokens, cache behavior, and latency. Removing one third of template characters does not establish one third lower total cost; catalogs, history, schemas, and cache reuse also matter.
+Evaluate the current capability-based browser/protected-value instruction selection
+on non-browser and browser tasks for success, inappropriate handoffs, total tokens,
+provider cache behavior, and latency. Deterministic disclosure and provider-payload
+tests establish which instructions are sent, not model task success or billed savings.
+Other instruction groups need evidence of irrelevant guidance before further splitting.
 
 ### O6 Semantic retrieval and catalog relevance
 
@@ -35,11 +37,12 @@ whether query-aware catalog selection improves discovery without making prompt
 prefixes unstable or hiding exact note identities. Large memory collections also
 need retrieval latency measurements before adopting a cached or persistent index.
 
-### O7 Cache immutable metadata and measure tool loading tradeoffs
+### O7 Measure tool loading tradeoffs and remaining startup cost
 
-[ToolLoadingState.registry](/home/alex/Developer/ricky.sh/src/ricky/agent/tool_loading.py:77) repeatedly constructs registries; [specs](/home/alex/Developer/ricky.sh/src/ricky/tools/registry.py:143) regenerates Pydantic schemas. [Runtime construction](/home/alex/Developer/ricky.sh/src/ricky/runtime/composition.py:251) eagerly builds integration clients, discovers resources, compiles workflows, and validates inventories; gateway later derives a reduced surface.
-
-Measure startup/assembly phases and cache immutable schema or parsed-bundle data by content identity. Keep owned clients session-scoped and keep policy, memory, credentials, and time fresh. A warm immutable catalog must not freeze eligibility or reuse a live runtime across incompatible scopes.
+Profile remaining startup and assembly costs after bounded schema reuse before
+adding registry, parsed-bundle, or workflow caches. Keep owned clients session-scoped
+and keep policy, memory, credentials, and time fresh. A warm immutable catalog must
+not freeze eligibility or reuse a live runtime across incompatible scopes.
 
 Turn-local schema loading adds model rounds on followups that need nonbaseline tools. Compare current loading, full exposure, and a bounded selection prototype using success, total tokens, cache usage, and latency. Sticky loading would revise an explicit architecture contract; it is an experiment proposal, not an approved implementation.
 

@@ -309,7 +309,9 @@ async def test_automatic_compaction_waits_for_complete_batch_and_never_replays_t
     tmp_path: Path,
 ) -> None:
     settings = _settings()
-    settings.context_char_limit = 65_000
+    # The common prompt omits unrelated browser instructions for this custom
+    # observation tool; trigger after two full batches with that smaller prefix.
+    settings.context_char_limit = 60_000
     session = AgentSession.create(settings, profile_scope=settings.resolve_profile_scope())
     tool = ObserveTool()
 

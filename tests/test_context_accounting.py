@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from io import StringIO
 from pathlib import Path
-from typing import Any
 
 import pytest
 from pydantic import TypeAdapter
@@ -18,14 +18,19 @@ from ricky.agent import (
 )
 from ricky.agent.context import serialize_canonical_request
 from ricky.agent.events import AgentEvent
+from ricky.agent.tool_loading import ToolLoadingState
+from ricky.browser.tools import browser_tool_descriptors
 from ricky.config import RickySettings
 from ricky.interfaces.cli.chat import ChatController
 from ricky.interfaces.cli.render import CliRenderer
 from ricky.llm import (
+    CompletionRequest,
     ImagePart,
     MediaArtifactRef,
     Message,
+    MessageDone,
     ModelInfo,
+    StreamEvent,
     TextPart,
     ThinkingPart,
     ToolCallPart,
@@ -50,10 +55,11 @@ class _NoCallProvider:
     def __init__(self) -> None:
         self.requests = 0
 
-    async def stream(self, _request: object) -> Any:
+    async def stream(self, request: CompletionRequest) -> AsyncIterator[StreamEvent]:
+        del request
         self.requests += 1
         if False:
-            yield None
+            yield MessageDone(message=Message.text("assistant", "unreachable"))
 
     async def aclose(self) -> None:
         pass
@@ -70,6 +76,44 @@ def _image(index: int, *, byte_count: int = 100, width: int = 10, height: int = 
             source_label=ProfileLabel.owned_by("personal"),
         )
     )
+
+
+@pytest.mark.parametrize("auto_compaction", [False, True])
+async def test_image_preflight_includes_unloaded_eligible_guidance(
+    auto_compaction: bool,
+) -> None:
+    settings = RickySettings.model_validate(
+        {"context": {"compaction": {"auto_enabled": auto_compaction}}}
+    )
+    session = AgentSession.create(settings, profile_scope=settings.resolve_profile_scope())
+    registry = ToolRegistry(
+        [tool for tool in browser_tool_descriptors() if tool.name == "browser_snapshot"]
+    )
+    state = ToolLoadingState("chat")
+    user_input = UserContent(parts=[_image(1)])
+    without_guidance = assemble_context(
+        session,
+        state.registry(registry),
+        eligible_registry=ToolRegistry([]),
+        turn_id="measure",
+        iteration=1,
+        user_input=user_input,
+        extra_system_sections={"tool_discovery_catalog": state.catalog(registry)},
+    )
+    # Fits if selection accidentally follows the loaded baseline; correctly
+    # fails when either the full preflight or its irreducible minimum includes
+    # the eligible browser instructions. This derives from the current prefix.
+    session.settings_snapshot["context_char_limit"] = without_guidance.report.serialized_chars + 100
+    provider = _NoCallProvider()
+    loop = AgentLoop(
+        provider=provider,
+        registry=registry,
+        settings=settings,
+        tool_loading="chat",
+    )
+    with pytest.raises(ValueError, match="[Cc]ontext.*character"):
+        await loop.validate_image_input(session, user_input)
+    assert provider.requests == 0
 
 
 def test_context_projects_latest_two_images_and_accounts_shared_limits() -> None:

@@ -161,6 +161,11 @@ calls, then reset for your next message. Loading does not run the selected
 tools or grant permission to use them. Your configured integrations and normal
 approval rules still apply.
 
+Ricky also selects its operating instructions for the capabilities available in
+the current runtime. Detailed browser guidance is included when browser tools
+are available, even before their argument definitions are loaded. General
+permission and completion rules always apply.
+
 If Ricky requests definitions that are already available, it receives guidance
 to use those tools directly. Reloading does not change supported arguments or
 fix a failed call. If it repeatedly loads tools without making any new ones

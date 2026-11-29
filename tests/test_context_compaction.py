@@ -28,6 +28,7 @@ from ricky.agent import (
     derive_observed_state,
     select_compaction_boundary,
 )
+from ricky.browser.tools import browser_tool_descriptors
 from ricky.config import RickySettings
 from ricky.interfaces.cli.chat import ChatController
 from ricky.interfaces.cli.render import CliRenderer
@@ -210,6 +211,37 @@ async def _compact(
     focus: str | None = None,
 ) -> list[AgentEvent]:
     return [event async for event in loop.compact_context(session, focus)]
+
+
+async def test_manual_compaction_accounts_unloaded_eligible_browser_instructions(
+    tmp_path: Path,
+) -> None:
+    settings = _settings()
+    session = _long_history(settings)
+    provider = ScriptedProvider([_summary_done()])
+    registry = ToolRegistry(
+        [tool for tool in browser_tool_descriptors() if tool.name == "browser_snapshot"]
+    )
+    loop = AgentLoop(
+        provider=provider,
+        registry=registry,
+        settings=settings,
+        cwd=tmp_path,
+        tool_loading="chat",
+    )
+    before = loop.inspect_context(session)
+    assert before.tool_count == 1  # Only load_tools is advertised.
+    events = await _compact(loop, session)
+    finished = next(event for event in events if isinstance(event, ContextCompactionFinishedEvent))
+    assert finished.after_report is not None
+    after = loop.inspect_context(session)
+    for report in (before, finished.after_report, after):
+        assert any(
+            section.name == "browser_guidance" and section.chars for section in report.sections
+        )
+        assert report.tool_count == 1
+    assert finished.after_report.serialized_chars == after.serialized_chars
+    assert all(request.tools == [] for request in provider.requests)
 
 
 def _request_text(request: CompletionRequest) -> str:

@@ -16,6 +16,7 @@ from ricky.agent.events import (
     UserInteractionRequiredEvent,
 )
 from ricky.agent.prompts import SYSTEM_PROMPT_V1
+from ricky.browser.tools import browser_tool_descriptors
 from ricky.config import (
     ContextSettings,
     GoogleAccountSettings,
@@ -311,7 +312,7 @@ def test_context_assembly_starts_with_shared_then_primary_soul_and_keeps_harness
 
     assembly = assemble_context(
         session,
-        ToolRegistry([]),
+        ToolRegistry(browser_tool_descriptors()),
         turn_id="turn_1",
         iteration=1,
     )
@@ -341,13 +342,20 @@ def test_context_assembly_starts_with_shared_then_primary_soul_and_keeps_harness
     assert "not necessarily the\n  Ricky harness source" in system_text
     assert "Modify workspace files only when the user's request explicitly calls" in system_text
     assert "Never use cwd as Ricky-owned scratch space" in system_text
-    assert "protected_values_catalog when available before asking the user" in system_text
-    assert "exact alias-to-site name matching is not required" in system_text
-    assert "multiple plausible entries remain ambiguous" in system_text
-    assert "Choose the approval boundary by the action's effect" in system_text
-    assert "ordinary interaction is not a substitute" in system_text
-    assert "including when an OTP auto-submits" in system_text
-    assert "Never blindly repeat a cart addition" in system_text
+    capability_text = "\n".join(
+        part.text
+        for message in assembly.request.messages[1:]
+        if message.role == "system"
+        for part in message.content
+        if isinstance(part, TextPart)
+    )
+    assert "protected_values_catalog when available before asking the user" in capability_text
+    assert "exact alias-to-site name matching is not required" in capability_text
+    assert "multiple plausible entries remain ambiguous" in capability_text
+    assert "Choose the approval boundary by the action's effect" in capability_text
+    assert "ordinary interaction is not a substitute" in capability_text
+    assert "including when an OTP auto-submits" in capability_text
+    assert "Never blindly repeat a cart addition" in capability_text
     assert f"under {user_data_dir.resolve()}/tmp/" in system_text
     assert "Never place temporary or ad hoc tools in <cwd>/scripts/" in system_text
 

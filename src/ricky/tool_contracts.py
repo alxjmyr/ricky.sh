@@ -9,6 +9,8 @@ from typing import Any, Literal, cast, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, RootModel
 
+from ricky.tool_schemas import tool_json_schema
+
 Risk = Literal["read_only", "mutating", "destructive"]
 EffectKind = Literal["none", "ricky_state", "external"]
 EffectAttemptReason = Literal["invalid_preflight", "denied"]
@@ -90,7 +92,7 @@ def inspect_tool_surface(tool: Any) -> None:
 
 def _inspect_json_object_schema(name: str, label: str, model: type[BaseModel]) -> None:
     try:
-        schema = model.model_json_schema()
+        schema = tool_json_schema(model)
         json.dumps(schema, allow_nan=False)
     except (TypeError, ValueError) as exc:
         raise ToolContractError(

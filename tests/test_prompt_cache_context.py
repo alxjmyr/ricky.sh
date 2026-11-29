@@ -217,6 +217,7 @@ async def test_loaded_nested_schema_reaches_each_provider_without_changing_catal
     initial = assemble_context(
         session,
         state.registry(registry),
+        eligible_registry=registry,
         turn_id="initial",
         iteration=1,
         extra_system_sections={"tool_discovery_catalog": catalog},
@@ -229,11 +230,14 @@ async def test_loaded_nested_schema_reaches_each_provider_without_changing_catal
     loaded = assemble_context(
         session,
         state.registry(registry),
+        eligible_registry=registry,
         turn_id="loaded",
         iteration=2,
         extra_system_sections={"tool_discovery_catalog": state.catalog(registry)},
         now=FIRST,
     ).request
+    assert "Browser task guidance:" in initial.model_dump_json()
+    assert "Protected-value guidance:" in initial.model_dump_json()
     assert loaded.messages == initial.messages
     assert state.catalog(registry) == catalog
     expected = next(spec for spec in registry.specs() if spec.name == "browser_commit")

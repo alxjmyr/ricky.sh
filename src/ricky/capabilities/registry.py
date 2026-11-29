@@ -20,6 +20,7 @@ from ricky.config import RickySettings, user_data_path
 from ricky.profiles import BUNDLED_OWNER
 from ricky.skills.registry import SkillRegistry
 from ricky.tool_contracts import ToolContractError, inspect_tool_contract
+from ricky.tool_schemas import tool_json_schema
 from ricky.tools.base import (
     StateGuardRegistry,
     Tool,
@@ -250,7 +251,7 @@ def tool_contract_digest(tool: Tool) -> str:
     payload = {
         "name": tool.name,
         "description": tool.description,
-        "parameters": tool.Params.model_json_schema(),
+        "parameters": tool_json_schema(tool.Params),
         "risk": tool.risk,
         "contract_version": int(getattr(tool, "contract_version", 1)),
         # Version-1 callable digests included this historical field. Preserve

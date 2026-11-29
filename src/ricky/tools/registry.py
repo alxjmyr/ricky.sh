@@ -13,6 +13,7 @@ from pydantic import BaseModel, JsonValue, ValidationError
 
 from ricky.llm import ToolArtifactRef, ToolSpec
 from ricky.tool_contracts import ReviewMode, inspect_tool_review_mode, inspect_tool_surface
+from ricky.tool_schemas import tool_json_schema
 from ricky.tools.arguments import normalize_arguments
 from ricky.tools.base import (
     EffectReceipt,
@@ -149,7 +150,7 @@ class ToolRegistry:
             ToolSpec(
                 name=tool.name,
                 description=tool.description,
-                parameters=tool.Params.model_json_schema(),
+                parameters=tool_json_schema(tool.Params),
             )
             for tool in self._tools.values()
         ]
@@ -390,7 +391,7 @@ def _validation_diagnostic(model: type[BaseModel], error: ValidationError) -> st
             for child in node:
                 collect(child)
 
-    collect(model.model_json_schema())
+    collect(tool_json_schema(model))
     issues = error.errors(include_url=False, include_context=False, include_input=False)
     summaries = []
     for issue in issues[:20]:

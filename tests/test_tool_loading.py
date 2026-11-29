@@ -24,6 +24,7 @@ from ricky.llm import (
     Message,
     MessageDone,
     StreamEvent,
+    TextPart,
     ToolCallPart,
     ToolResultPart,
 )
@@ -117,6 +118,49 @@ async def test_batched_loading_is_native_and_resets_after_turn() -> None:
     assert loop.inspect_context(session).tool_count == 1
     _ = [event async for event in loop.run_turn(session, "follow up")]
     assert names(provider.requests[-1]) == {"load_tools"}
+
+
+async def test_eligible_browser_guidance_is_stable_before_loading_and_after_reset() -> None:
+    settings = RickySettings()
+    session = session_for(settings)
+    browser = RecordingTool("browser_snapshot")
+    protected = RecordingTool("protected_values_catalog")
+    provider = Provider(
+        calls(("load_tools", {"names": [browser.name, protected.name]})),
+        Message.text("assistant", "No action requested."),
+        Message.text("assistant", "Next turn."),
+    )
+    loop = AgentLoop(
+        provider=provider,
+        registry=ToolRegistry([browser, protected]),
+        settings=settings,
+        tool_loading="chat",
+    )
+    inspection = loop.inspect_context(session)
+    assert {"browser_guidance", "protected_value_guidance"} <= {
+        section.name for section in inspection.sections
+    }
+    for user_input in ("Inspect available capabilities", "Thanks"):
+        events = [event async for event in loop.run_turn(session, user_input)]
+        assert isinstance(events[-1], TurnFinishedEvent) and events[-1].error is None
+    initial, loaded, reset = provider.requests
+    assert names(initial) == names(reset) == {"load_tools"}
+    assert names(loaded) == {"load_tools", browser.name, protected.name}
+    prefixes = [
+        [message for message in request.messages if message.role == "system"]
+        for request in provider.requests
+    ]
+    assert prefixes[0] == prefixes[1] == prefixes[2]
+    text = "\n".join(
+        part.text
+        for message in prefixes[0]
+        for part in message.content
+        if isinstance(part, TextPart)
+    )
+    assert "Browser task guidance:" in text
+    assert "Protected-value guidance:" in text
+    assert "obtain the tool's\n  required approval" in text
+    assert browser.calls == protected.calls == []
 
 
 async def test_invalid_batch_and_same_response_calls_cannot_dispatch() -> None:
