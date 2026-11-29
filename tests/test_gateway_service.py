@@ -110,8 +110,10 @@ class BlockingDispatcher:
         self.worker_cancelled = False
         self.store = BlockingExecutionStore()
 
-    async def worker_once(self, *, scope: ProfileScope) -> list[Any]:
-        del scope
+    async def worker_once(
+        self, *, scope: ProfileScope, claim_limit: int | None = None
+    ) -> list[Any]:
+        del scope, claim_limit
         self.worker_started.set()
         try:
             await asyncio.Event().wait()
@@ -434,6 +436,199 @@ async def test_process_once_starts_oldest_first_bounded_batch(tmp_path: Path) ->
     assert conversations.processed == ["oldest", "newest"]
 
 
+async def test_failed_conversation_batch_joins_blocked_siblings(tmp_path: Path) -> None:
+    started, released, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class Conversations(RecordingConversations):
+        async def process(self, message_id: str) -> None:
+            if message_id == "fail":
+                await started.wait()
+                raise RuntimeError("failed before turn")
+            started.set()
+            try:
+                await released.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    messages = [_inbound_stub("fail", destination="a"), _inbound_stub("slow", destination="b")]
+    service = GatewayService(
+        _settings(tmp_path),
+        messaging=cast_any(BlockingMessaging()),
+        conversations=cast_any(Conversations(messages)),
+        dispatcher=cast_any(BlockingDispatcher()),
+    )
+    try:
+        with pytest.raises(RuntimeError, match="failed before turn"):
+            await asyncio.wait_for(service._process_messages(messages), 2)
+        assert cancelled.is_set()
+    finally:
+        released.set()
+
+
+async def test_repeated_batch_cancellation_waits_for_child_cleanup(tmp_path: Path) -> None:
+    started, cleaning, release, finished = (
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
+
+    class Conversations(RecordingConversations):
+        async def process(self, message_id: str) -> None:
+            del message_id
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await release.wait()
+                finished.set()
+
+    messages = [_inbound_stub("slow")]
+    service = GatewayService(
+        _settings(tmp_path),
+        messaging=cast_any(BlockingMessaging()),
+        conversations=cast_any(Conversations(messages)),
+        dispatcher=cast_any(BlockingDispatcher()),
+    )
+    owner = asyncio.create_task(service._process_messages(messages))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        owner.cancel()
+        await asyncio.wait_for(cleaning.wait(), 2)
+        owner.cancel()
+        await asyncio.sleep(0)
+        assert not owner.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(owner, 2)
+        assert finished.is_set()
+    finally:
+        release.set()
+        owner.cancel()
+        await asyncio.gather(owner, return_exceptions=True)
+
+
+async def test_inbox_refills_free_slot_without_overlapping_a_conversation(tmp_path: Path) -> None:
+    released, next_started, same_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    stop = asyncio.Event()
+    messages = [
+        _inbound_stub("slow", destination="a"),
+        _inbound_stub("same", destination="a"),
+        _inbound_stub("fast", destination="b"),
+        _inbound_stub("next", destination="c"),
+    ]
+    pending = {message.id: message for message in messages}
+    active = 0
+    maximum = 0
+
+    class Inbox:
+        async def list_pending_oldest(
+            self, *, limit: int, distinct_conversations: bool, exclude_conversations: tuple
+        ) -> list[Any]:
+            assert distinct_conversations
+            blocked = set(exclude_conversations)
+            selected = []
+            for message in pending.values():
+                key = (
+                    message.transport,
+                    message.account,
+                    message.destination_id,
+                    message.thread_id,
+                )
+                if key not in blocked:
+                    selected.append(message)
+                    blocked.add(key)
+                if len(selected) == limit:
+                    break
+            return selected
+
+        async def get_inbox(self, message_id: str) -> Any:
+            return SimpleNamespace(status="pending" if message_id in pending else "processed")
+
+    class Conversations:
+        messaging = Inbox()
+
+        async def process(self, message_id: str) -> None:
+            nonlocal active, maximum
+            pending.pop(message_id)
+            active += 1
+            maximum = max(maximum, active)
+            try:
+                if message_id == "slow":
+                    await released.wait()
+                elif message_id == "next":
+                    next_started.set()
+                elif message_id == "same":
+                    same_started.set()
+            finally:
+                active -= 1
+
+    settings = _settings(tmp_path)
+    settings.gateway.concurrency = 2
+    service = GatewayService(
+        settings,
+        messaging=cast_any(BlockingMessaging()),
+        conversations=cast_any(Conversations()),
+        dispatcher=cast_any(BlockingDispatcher()),
+    )
+    owner = asyncio.create_task(service._inbox_loop(stop))
+    try:
+        await asyncio.wait_for(next_started.wait(), 2)
+        assert not same_started.is_set()
+        released.set()
+        await asyncio.wait_for(same_started.wait(), 2)
+        assert maximum == 2
+    finally:
+        stop.set()
+        owner.cancel()
+        await asyncio.gather(owner, return_exceptions=True)
+    assert active == 0
+
+
+async def test_execution_workers_refill_without_waiting_for_slowest(tmp_path: Path) -> None:
+    slow_started, next_started, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    stop = asyncio.Event()
+    claims: list[int | None] = []
+
+    class Dispatcher(BlockingDispatcher):
+        async def worker_once(
+            self, *, scope: ProfileScope, claim_limit: int | None = None
+        ) -> list[Any]:
+            del scope
+            claims.append(claim_limit)
+            number = len(claims)
+            if number == 1:
+                slow_started.set()
+                await release.wait()
+            elif number == 2:
+                await slow_started.wait()
+            else:
+                next_started.set()
+                await stop.wait()
+            return [SimpleNamespace()]
+
+    settings = _settings(tmp_path)
+    settings.executions.concurrency = 2
+    service = GatewayService(
+        settings,
+        messaging=cast_any(BlockingMessaging()),
+        conversations=cast_any(BlockingConversations()),
+        dispatcher=cast_any(Dispatcher()),
+    )
+    owner = asyncio.create_task(service._execution_loop(stop))
+    try:
+        await asyncio.wait_for(next_started.wait(), 2)
+        assert not release.is_set()
+        assert claims == [1, 1, 1]
+    finally:
+        stop.set()
+        release.set()
+        owner.cancel()
+        await asyncio.gather(owner, return_exceptions=True)
+
+
 async def test_gateway_notification_service_adds_conversation_correlation(
     tmp_path: Path,
 ) -> None:
@@ -521,8 +716,10 @@ class LifecycleConversations:
 
 
 class LifecycleDispatcher:
-    async def worker_once(self, *, scope: ProfileScope) -> list[Any]:
-        del scope
+    async def worker_once(
+        self, *, scope: ProfileScope, claim_limit: int | None = None
+    ) -> list[Any]:
+        del scope, claim_limit
         return []
 
     async def project_notifications(self, *, scope: ProfileScope) -> int:

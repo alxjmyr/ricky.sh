@@ -96,9 +96,8 @@ Get agreement before applying a material contract or effect change. A direct,
 unambiguous request for a local correction does not require a redundant
 approval.
 
-Moving a workflow between profile roots, or invoking a project workflow with a
-different primary profile, changes its qualified identity and data-access
-boundary. Changing additional accessible profiles changes discovery and
+Moving a workflow between profile roots changes its qualified identity and
+data-access boundary. Changing additional accessible profiles changes discovery and
 provider policy. Treat either as an explicit ownership, authority, and saved-run
 compatibility change—not as a routine file move. Prefer a new qualified
 workflow identity and preserve important incomplete runs under their original
@@ -124,7 +123,7 @@ Keep these V2 invariants:
 - Keep `version = 2`. Do not introduce V1 `entry`, transition tables,
   `prompt`, `router`, `complete_step`, captures, or binding templates.
 - Do not add a `profile` key to `workflow.toml`. Ownership comes from the
-  profile bundle path, or from the primary profile for a project bundle.
+  profile bundle path. A project working directory grants no resource ownership.
 - Keep the top-level graph and each `foreach` body acyclic. Declare all
   dependencies with `needs`.
 - Keep invocation arguments typed and documented. Treat a rename, removal,

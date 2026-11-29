@@ -347,22 +347,27 @@ class SessionStore:
         limit: int,
     ) -> list[StoredSession]:
         with closing(self._connect()) as connection, connection:
-            if status is None:
-                rows = connection.execute(
-                    "SELECT * FROM sessions ORDER BY updated_at DESC, id"
-                ).fetchall()
-            else:
-                rows = connection.execute(
-                    """SELECT * FROM sessions WHERE status = ?
-                       ORDER BY updated_at DESC, id""",
-                    (status,),
-                ).fetchall()
-            permitted = [
-                stored
-                for row in rows
-                if scope.permits((stored := self._stored_session(row)).profile_label)
-            ]
-            return permitted[:limit]
+            query = (
+                "SELECT id, schema_version, "
+                "json_extract(session_json, '$.profile_scope') AS profile_scope FROM sessions"
+            )
+            if status is not None:
+                query += " WHERE status = ?"
+            query += " ORDER BY updated_at DESC, id"
+            permitted: list[StoredSession] = []
+            try:
+                rows = connection.execute(query, (status,) if status is not None else ())
+                for row in rows:
+                    if not scope.permits(_metadata_label(row)):
+                        continue
+                    permitted.append(
+                        self._stored_session(self._required_session(connection, row["id"]))
+                    )
+                    if len(permitted) == limit:
+                        break
+            except sqlite3.OperationalError as exc:
+                raise SessionSchemaError("stored session metadata is malformed") from exc
+            return permitted
 
     def _acquire(
         self,
@@ -593,13 +598,20 @@ class SessionStore:
 
     def _session_counts(self, scope: ProfileScope) -> dict[str, int]:
         with closing(self._connect()) as connection, connection:
-            rows = connection.execute("SELECT * FROM sessions").fetchall()
-        counts: dict[str, int] = {}
-        for row in rows:
-            stored = self._stored_session(row)
-            if scope.permits(stored.profile_label):
-                counts[stored.status] = counts.get(stored.status, 0) + 1
-        return counts
+            counts: dict[str, int] = {}
+            try:
+                rows = connection.execute(
+                    "SELECT status, schema_version, "
+                    "json_extract(session_json, '$.profile_scope') AS profile_scope FROM sessions"
+                )
+                for row in rows:
+                    if row["status"] not in {"active", "archived", "uncertain"}:
+                        raise SessionSchemaError("stored session status is malformed")
+                    if scope.permits(_metadata_label(row)):
+                        counts[row["status"]] = counts.get(row["status"], 0) + 1
+            except sqlite3.OperationalError as exc:
+                raise SessionSchemaError("stored session metadata is malformed") from exc
+            return counts
 
     def _fail_turn(
         self,
@@ -831,6 +843,21 @@ class SessionStore:
             raise
         finally:
             connection.close()
+
+
+def _metadata_label(row: sqlite3.Row) -> ProfileLabel:
+    """Validate access metadata without materializing canonical history."""
+
+    if row["schema_version"] != SCHEMA_VERSION:
+        raise SessionSchemaError("stored session schema is unsupported")
+    try:
+        payload = row["profile_scope"]
+        scope = ProfileScope.model_validate_json(payload)
+        if scope.model_dump(mode="json") != json.loads(payload):
+            raise ValueError("noncanonical scope")
+    except (ValueError, TypeError) as exc:
+        raise SessionSchemaError("stored session profile scope is malformed") from exc
+    return scope.label()
 
 
 def _durable_session(session: AgentSession) -> AgentSession:

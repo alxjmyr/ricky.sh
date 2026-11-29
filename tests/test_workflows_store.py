@@ -244,3 +244,49 @@ async def test_store_refuses_to_abandon_completed_run(tmp_path: Path) -> None:
         await store.abandon(run.id, profile_scope=run.profile_scope)
 
     assert (await store.load(run.id, profile_scope=run.profile_scope)).status == "completed"
+
+
+async def test_run_lifetime_lock_excludes_another_process_and_releases_on_exit(
+    tmp_path: Path,
+) -> None:
+    import sys
+
+    settings = _settings(tmp_path)
+    store = WorkflowRunStore(settings)
+    run = _run()
+    await store.save(run)
+    script = """
+import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print('owned')
+else:
+    print('available')
+finally:
+    os.close(fd)
+"""
+
+    async def inspect_lock() -> str:
+        child = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            script,
+            str(store.path(run.id, "user").with_suffix(".owner.lock")),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(child.communicate(), 5)
+            assert child.returncode == 0, stderr.decode()
+            return stdout.decode().strip()
+        finally:
+            if child.returncode is None:
+                child.kill()
+                await child.wait()
+
+    with store.ownership(run.id):
+        assert await inspect_lock() == "owned"
+    assert await inspect_lock() == "available"
+    assert not (tmp_path / "project-data").exists()

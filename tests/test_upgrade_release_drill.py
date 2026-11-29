@@ -583,8 +583,11 @@ from ricky.skills.registry import discover_skills
 from ricky.skills.search import SearchSkillResourcesTool
 from ricky.skills.tool import ReadSkillResourceTool
 from ricky.tools import ToolContext, ToolRegistry
+from ricky.tools.builtin import _file_worker
+from ricky.tools.builtin.files import ReadFileParams, ReadFileTool
 
 assert Path(ricky.__file__).is_relative_to(Path(sys.prefix))
+assert Path(_file_worker.__file__).is_relative_to(Path(sys.prefix))
 
 async def check():
     settings = RickySettings()
@@ -593,6 +596,14 @@ async def check():
     assert skills.activate(session, 'bundled/ricky-docs').ok
     tools = ToolRegistry([SearchSkillResourcesTool(skills), ReadSkillResourceTool(skills)])
     ctx = ToolContext(cwd=Path.cwd(), settings=settings, session=session)
+    tiny = Path.cwd() / 'installed-file-worker-smoke.txt'
+    tiny.write_text('packaged worker evidence')
+    try:
+        file_result = await ReadFileTool().run(ReadFileParams(path=tiny.name), ctx)
+        assert file_result.content == '1: packaged worker evidence', file_result.content
+        assert not file_result.is_error
+    finally:
+        tiny.unlink()
     result = await tools.dispatch('search_skill_resources', {
         'query': 'schedule refresh', 'path': 'references/docs/jobs-and-schedules.md'
     }, ctx)

@@ -188,18 +188,43 @@ class WorkflowRunner:
             graph_fingerprint=self.graph.fingerprint,
             steps=step_records_for(self.graph.spec.steps),
         )
-        await self._event(run, "run_created")
-        await self._event(
-            run,
-            "graph_compiled",
-            details={"roots": self.graph.roots, "fingerprint": self.graph.fingerprint},
-        )
-        await self._save(run)
-        return await self.run(run)
+        async with self._ownership(run):
+            await self._event(run, "run_created")
+            await self._event(
+                run,
+                "graph_compiled",
+                details={"roots": self.graph.roots, "fingerprint": self.graph.fingerprint},
+            )
+            await self._save(run)
+            return await self._run_owned(run)
 
     async def resume(self, run: WorkflowRun) -> WorkflowRun:
         """Resume only a matching graph and convert uncertain effects to in-doubt."""
 
+        async with self._ownership(run):
+            return await self._resume_owned(run)
+
+    @asynccontextmanager
+    async def _ownership(self, run: WorkflowRun) -> AsyncIterator[None]:
+        # A checkpoint callback may add events or wrap the store, so ownership
+        # derives from the configured run root rather than callback introspection.
+        if self.checkpoint is None:
+            yield
+            return
+        store = WorkflowRunStore(self.settings)
+        with store.ownership(run.id):
+            if store.path(run.id, run.storage_scope).exists():
+                current = await store.load(
+                    run.id, scope=run.storage_scope, profile_scope=self.session.profile_scope
+                )
+                if current != run:
+                    raise ValueError(
+                        f"workflow run {run.id!r} changed since it was loaded; "
+                        "reload before resuming"
+                    )
+            yield
+
+    async def _resume_owned(self, run: WorkflowRun) -> WorkflowRun:
         if run.graph_fingerprint != self.graph.fingerprint:
             raise ValueError(
                 "cannot resume changed workflow graph: "
@@ -249,11 +274,15 @@ class WorkflowRunner:
                     item.finished_at = None
         await self._event(run, "run_resumed")
         await self._save(run)
-        return await self.run(run)
+        return await self._run_owned(run)
 
     async def run(self, run: WorkflowRun) -> WorkflowRun:
         """Run all safe pending top-level work to a terminal run state."""
 
+        async with self._ownership(run):
+            return await self._run_owned(run)
+
+    async def _run_owned(self, run: WorkflowRun) -> WorkflowRun:
         if any(record.status == "in_doubt" for record in self._all_records(run)):
             return await self._finish(run, "in_doubt")
         try:
@@ -518,6 +547,13 @@ class WorkflowRunner:
             await self._save(run)
             raise
         except ModelTaskFailure as exc:
+            if exc.metrics is not None:
+                await self._event(
+                    run,
+                    "context_debug",
+                    record=record,
+                    details=exc.metrics.model_dump(mode="json"),
+                )
             attempt.status = "failed"
             attempt.finished_at = utc_now()
             attempt.usage = exc.usage
@@ -676,6 +712,9 @@ class WorkflowRunner:
                 retry_on=step.retry.on,
                 skill_body=self.skill_bodies.get(step.skill) if step.skill else None,
                 max_result_chars=self.settings.workflow.max_result_chars,
+                context_settings=self.settings.context,
+                model_context=self.session.model_context,
+                context_char_limit=self.settings.context_char_limit,
             )
             await self._event(
                 run,
@@ -709,6 +748,9 @@ class WorkflowRunner:
                 retry_on=step.retry.on,
                 skill_body=self.skill_bodies.get(step.skill) if step.skill else None,
                 max_result_chars=self.settings.workflow.max_result_chars,
+                context_settings=self.settings.context,
+                model_context=self.session.model_context,
+                context_char_limit=self.settings.context_char_limit,
             )
             await self._event(
                 run,
@@ -1597,11 +1639,7 @@ class WorkflowService:
         source_path = (loaded.bundle_path / "workflow.toml").resolve()
         source = WorkflowSourceIdentity(
             path=str(source_path),
-            scope=(
-                "bundled"
-                if source_path.is_relative_to(bundled_workflows_dir())
-                else "user"
-            ),
+            scope=("bundled" if source_path.is_relative_to(bundled_workflows_dir()) else "user"),
             content_digest=hashlib.sha256(source_path.read_bytes()).hexdigest(),
             resource=loaded.resource,
         )

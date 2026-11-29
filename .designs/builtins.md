@@ -61,7 +61,7 @@ Resource identity therefore carries an explicit origin:
 
 Origin is derived from the configured root that produced the resource, never
 from path spelling. `ricky.capabilities.registry.derive_skill_owners` already
-states this rule and must apply it to all three origins.
+states this rule and must apply it to both origins.
 
 ## Precedence and overrides
 

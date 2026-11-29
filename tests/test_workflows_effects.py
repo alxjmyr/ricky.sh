@@ -201,7 +201,7 @@ def _build(
     max_attempts: int = 1,
     args: dict[str, object] | None = None,
 ) -> WorkflowRunner:
-    settings = RickySettings(user_data_dir=".test-ricky")
+    settings = RickySettings()
     registry = ToolRegistry([tool])
     spec = WorkflowSpec.model_validate(
         {
@@ -556,7 +556,7 @@ async def test_resume_refuses_changed_graph_with_both_source_identities() -> Non
 
 async def test_effects_are_globally_exclusive_across_parallel_foreach() -> None:
     tool = SyntheticEffectTool()
-    settings = RickySettings(user_data_dir=".test-ricky")
+    settings = RickySettings()
     registry = ToolRegistry([tool])
     spec = WorkflowSpec.model_validate(
         {
@@ -629,7 +629,7 @@ async def test_effects_are_globally_exclusive_across_parallel_foreach() -> None:
 
 
 async def test_approval_steps_are_globally_exclusive() -> None:
-    settings = RickySettings(user_data_dir=".test-ricky")
+    settings = RickySettings()
     registry = ToolRegistry([])
     spec = WorkflowSpec.model_validate(
         {
@@ -699,7 +699,7 @@ async def test_approval_steps_are_globally_exclusive() -> None:
 
 
 async def test_select_approval_fixture_uses_stable_keys_without_prompt() -> None:
-    settings = RickySettings(user_data_dir=".test-ricky")
+    settings = RickySettings()
     registry = ToolRegistry([])
     spec = WorkflowSpec.model_validate(
         {
@@ -754,3 +754,69 @@ async def test_select_approval_fixture_uses_stable_keys_without_prompt() -> None
         "rejected": [{"id": "a"}],
         "selected_keys": ["b"],
     }
+
+
+async def test_checkpointed_resume_rejects_concurrent_owner_and_stale_snapshot(
+    tmp_path: Path,
+) -> None:
+    from ricky.workflows.run_store import WorkflowRunStore
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingEffect(SyntheticEffectTool):
+        async def run(self, params: BaseModel, ctx: ToolContext) -> ToolResult:
+            self.calls += 1
+            entered.set()
+            await release.wait()
+            return ToolResult(
+                content="accepted",
+                data={"accepted": True},
+                effect_receipt=EffectReceipt(disposition="performed"),
+            )
+
+    effect = BlockingEffect()
+    settings = RickySettings(user_data_dir=str(tmp_path / "user"))
+    store = WorkflowRunStore(settings)
+    first, second = _build(effect), _build(effect)
+    for runner in (first, second):
+        runner.settings = settings
+        runner.checkpoint = store.save
+    original = WorkflowRun(
+        profile_scope=first.session.profile_scope,
+        workflow_name=first.graph.spec.name,
+        source=first.source,
+        provider=first.session.provider,
+        model=first.session.model,
+        storage_scope="user",
+        graph_fingerprint=first.graph.fingerprint,
+        steps={"effect": StepRecord(step_id="effect", execution_address="effect", kind="tool")},
+    )
+    await store.save(original)
+    stale = original.model_copy(deep=True)
+    task = asyncio.create_task(first.resume(original))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        with pytest.raises(ValueError, match="active owner"):
+            await second.resume(stale)
+        with pytest.raises(ValueError, match="active owner"):
+            await store.abandon(original.id, scope="user", profile_scope=original.profile_scope)
+        with pytest.raises(ValueError, match="active owner"):
+            await store.reconcile(
+                original.id,
+                "effect",
+                completed=False,
+                scope="user",
+                profile_scope=original.profile_scope,
+            )
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 5)
+    assert effect.calls == 1
+    with pytest.raises(ValueError, match="changed since it was loaded"):
+        await second.resume(stale)
+    current = await store.load(original.id, scope="user", profile_scope=original.profile_scope)
+    assert current.status == "completed"
+    assert len(current.effect_journal) == 1
+    assert (await second.resume(current)).status == "completed"
+    assert effect.calls == 1

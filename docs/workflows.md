@@ -38,7 +38,10 @@ identifies the affected workflow; an unavailable tool does not mean that its fil
 The bundled email-triage workflow reads whole threads for context, but marks read or
 trashes only each selected search-result message. Other messages in the thread are
 not changed. Message IDs also distinguish job effects when a new message arrives
-in a previously processed thread. Review tasks remain grouped by thread.
+in a previously processed thread. Each selected thread is investigated and drafted
+once per run. Action messages become read only after their review task is saved;
+failed drafting or parking leaves them available to the next unread-mail search.
+The final report uses recorded label, trash, and memory-write outcomes.
 
 When upgrading from thread-based email triage, existing receipts remain valid and
 need no migration. For scheduled jobs that use this workflow, increment the job's
@@ -131,6 +134,9 @@ ricky workflow abandon RUN_ID
 ```
 
 Resume requires the same compiled workflow graph. Ricky refuses to resume after graph drift.
+Only one process can execute or recover a saved run at a time. Resume, abandon,
+and reconcile reject a run with an active owner. If a run changed after it was
+loaded, inspect its current state before retrying resume.
 
 If an external effect started but its result is unknown, Ricky records the effect as in doubt and
 does not replay it. Inspect the external system, then record what actually happened:
@@ -166,6 +172,12 @@ Version 2 workflows compose these step kinds:
 Steps declare dependencies through `needs`, conditions through `when`, and data references to the
 trigger or prior step outputs. Result schemas prevent prose-shaped output from silently entering a
 typed downstream step.
+
+Data operators include `project`, `filter`, `partition`, `sort`, `limit`, `merge`,
+`unique`, and `lookup`. `unique` accepts `items` and a dotted `path`, retaining the
+first item for each exact JSON key in source order. `lookup` accepts `items`,
+`path`, and `equals`; it returns exactly one matching item or fails when the join
+is missing or ambiguous. Both return their result under `value`.
 
 ## Author a workflow
 

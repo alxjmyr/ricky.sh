@@ -1,5 +1,31 @@
 # Test ownership and local execution
 
+Harness defect regressions stay at their owners: `test_agent_loop.py` covers
+partially completed tool batches, repeated call IDs, and truncated responses;
+`test_context_compaction.py` rejects truncated summaries;
+`test_tool_result_offloading.py` joins repeated cancellation before artifact cleanup;
+`test_workflows_model_task.py` checks complete private-request budgets and metrics,
+missing terminal events without read replay, and private-tool cleanup under
+repeated cancellation.
+`test_memory_store.py` covers peer/manual note changes without reparsing unchanged
+bodies and preserves index failures until successful publication.
+`test_sessions_store.py` bounds full-history deserialization for metadata
+queries. `test_gateway_service.py` checks joined sibling failure and independent
+slot refill, while `test_messaging_store.py` owns backlog selection across conversations.
+`test_workflows_effects.py` and `test_workflows_store.py` cover lifetime execution
+ownership, stale resumes, and cross-process exclusion. `test_durable_tasks_review.py`
+owns concurrent deduplication and joined publication under repeated cancellation.
+`test_jobs_recurring.py` covers task-pool selection beyond cooldown prefixes.
+`test_email_triage_workflow.py` checks one processing pass per thread, durable
+parking before marking messages read, and compact reporting; `test_gmail_tools.py`
+retains message-effect receipt and newly arrived mail assertions.
+`test_file_tool_bounds.py` covers scan completeness, bounded subprocess work,
+untrusted working-directory imports, and cancellation. `test_shell_lifecycle.py`
+owns bounded output capture and joined process-group cleanup. Integration tool
+suites cover body ranges, continuation cursors, and joined Gmail fan-out failures.
+The existing installed-wheel smoke in `test_upgrade_release_drill.py` checks the
+standalone file worker from the installed package, without another release fixture.
+
 See [the development guide](../docs/development.md#run-tests-locally) for local
 commands. `uv run pytest` includes every lane. The core lane excludes only real
 Chrome and released-installation drills; it retains real stores, transactions,
@@ -49,6 +75,9 @@ controls, and stale-image rejection.
 `test_playwright_backend_snapshot.py` checks bounded concurrent visual inspection,
 DOM-ordered results, candidate truncation, and joined cleanup on cancellation or
 inspection failure without launching Chrome.
+Semantic enrichment checks at most eight concurrent descriptor reads, unchanged
+ARIA/ref order, atomic publication, and joined cleanup after failure or repeated
+cancellation. Native handles are disposed before the snapshot deadline returns.
 It also covers pinned-element disposal, reordered-locator rejection, and a
 single fully masked recapture when a frame detaches. Real-browser mask and
 freshness tests exercise the native element-handle observation path.

@@ -49,6 +49,11 @@ def decode_base64url(value: str) -> bytes:
 
 def extract_body_text(payload: dict[str, Any], *, char_limit: int) -> str:
     """Prefer the first plain body, falling back to deterministic HTML text."""
+    return _cap_body(extract_complete_body_text(payload), char_limit)
+
+
+def extract_complete_body_text(payload: dict[str, Any]) -> str:
+    """Decode the body before the reader selects a recoverable character range."""
     plain: str | None = None
     html: str | None = None
     for part in _walk_parts(payload):
@@ -66,7 +71,7 @@ def extract_body_text(payload: dict[str, Any], *, char_limit: int) -> str:
         elif mime_type == "text/html" and html is None:
             html = strip_html(text)
     selected = plain if plain is not None else html or ""
-    return _cap_body(selected.strip(), char_limit)
+    return selected.strip()
 
 
 class AttachmentPart(TypedDict):

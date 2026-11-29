@@ -113,8 +113,8 @@ complete bundle into an accessible profile and use that qualified identity.
   to use the configured default selection.
 - Author `[context]` with `lineage = 1` and `revision = 1`. These values are
   model-context controls, not job identity or retention settings.
-- Prefer a project bundle for project-authored behavior. Prefer a profile
-  bundle when the job should follow its owner across projects. Resources are
+- Store every user-authored job in its owning profile. Bind a project working
+  directory separately when the job needs filesystem access. Resources are
   identified as `<profile>/<name>`; use the qualified form in commands and
   schedules. Treat an unqualified name as shorthand only when discovery proves
   that it resolves to exactly one accessible job.

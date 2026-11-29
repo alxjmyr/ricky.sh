@@ -597,3 +597,77 @@ async def test_job_loop_uses_same_offload_projection_and_bounded_transcript(
     finished = next(record for record in records if record["kind"] == "tool_call_finished")
     assert finished["offloaded"] is True
     assert finished["artifact_id"] == result.artifact.id
+
+
+async def test_repeated_cancellation_joins_artifact_writer_before_cleanup(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    session = AgentSession.create(settings, profile_scope=settings.resolve_profile_scope())
+    store = _BlockingStore(settings, session.id)
+    task = asyncio.create_task(
+        store.offload(
+            session,
+            call_id="cancel-twice",
+            tool_name="large_result",
+            content="x" * 80,
+            excerpt_chars=12,
+        )
+    )
+    try:
+        assert await asyncio.to_thread(store.started.wait, 2)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert store._lock.locked()
+    finally:
+        store.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+    assert session.artifacts == []
+    assert not store.root.exists() or list(store.root.iterdir()) == []
+    assert not store._lock.locked()
+
+
+async def test_repeated_cancellation_also_joins_artifact_removal(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    session = AgentSession.create(settings, profile_scope=settings.resolve_profile_scope())
+    cleanup_entered = asyncio.Event()
+    cleanup_release = threading.Event()
+    event_loop = asyncio.get_running_loop()
+
+    class CleanupBlockingStore(_BlockingStore):
+        def _remove_file(self, relative_path: str) -> None:
+            event_loop.call_soon_threadsafe(cleanup_entered.set)
+            assert cleanup_release.wait(5), "artifact cleanup was not released"
+            super()._remove_file(relative_path)
+
+    store = CleanupBlockingStore(settings, session.id)
+    task = asyncio.create_task(
+        store.offload(
+            session,
+            call_id="cancel-cleanup",
+            tool_name="large_result",
+            content="x" * 80,
+            excerpt_chars=12,
+        )
+    )
+    try:
+        assert await asyncio.to_thread(store.started.wait, 2)
+        task.cancel()
+        await asyncio.sleep(0)
+        store.release.set()
+        await asyncio.wait_for(cleanup_entered.wait(), 2)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert store._lock.locked()
+    finally:
+        store.release.set()
+        cleanup_release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+    assert session.artifacts == []
+    assert list(store.root.iterdir()) == []

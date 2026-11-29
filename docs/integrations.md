@@ -87,6 +87,9 @@ Reads run automatically by default. Sending, marking read, and downloading requi
 Marking read cannot be reversed by Ricky. If a send becomes ambiguous after a network failure,
 inspect Slack before you retry.
 
+Long threads return bounded pages. When a result includes a continuation cursor, Ricky can read
+the next page with the same channel and thread. A truncated page is not the complete discussion.
+
 ## Connect Google accounts
 
 Gmail and Google Calendar share profile-qualified Google accounts. Each profile has its own OAuth
@@ -150,9 +153,14 @@ identities as model context. Tool and workflow calls still require the exact qua
 Ricky can read:
 
 - Gmail search results using Gmail query syntax
-- Complete messages and chronological threads
+- Message bodies and chronological threads
 - Labels
 - Existing Gmail drafts
+
+Long message bodies include the next character offset. Ricky can continue with
+`gmail_read_message` using the same message ID and `body_offset`; thread reads provide the same
+guidance for each shortened message. Search and draft lists return `page_token` when more results
+remain. Continue with the same account and filters to retrieve the remaining evidence.
 
 Ricky can also:
 
@@ -188,6 +196,8 @@ description or location; explicit null values are rejected.
 
 Use calendar and event IDs returned by an earlier read. Event listing defaults to the next seven
 days. Availability reports busy blocks; free time is the remainder of the interval you requested.
+Calendar and event lists include a continuation token when more results remain. Event continuation
+requires the exact `time_min` and `time_max` returned with the token, plus the same calendar and query.
 
 Use ISO dates or date-times. For all-day events, the end date is exclusive. Supply an IANA timezone
 when the account's calendar timezone is not the intended one.

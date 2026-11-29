@@ -308,7 +308,19 @@ class GatewayService:
                 message.thread_id,
             )
             grouped.setdefault(key, []).append(message)
-        await asyncio.gather(*(self._process_conversation(group) for group in grouped.values()))
+        tasks = [
+            asyncio.create_task(self._process_conversation(group)) for group in grouped.values()
+        ]
+        batch = asyncio.gather(*tasks)
+        try:
+            await asyncio.shield(batch)
+        finally:
+            try:
+                await _cancel_and_join(tasks)
+            finally:
+                if batch.done():
+                    with suppress(BaseException):
+                        batch.exception()
 
     async def _emit(
         self,
@@ -354,26 +366,56 @@ class GatewayService:
             await self.messaging.poll_once(account)
 
     async def _inbox_loop(self, stop: asyncio.Event) -> None:
-        while not stop.is_set():
-            messages = await self.conversations.messaging.list_pending_oldest(
-                limit=self.settings.gateway.concurrency,
-            )
-            if messages:
-                await self._process_messages(messages)
-                progressed = False
-                for message in messages:
-                    current = await self.conversations.messaging.get_inbox(message.id)
-                    if current.status != "pending":
-                        progressed = True
+        running: dict[tuple[str, str, str, str | None], asyncio.Task[None]] = {}
+        stopped = asyncio.create_task(stop.wait())
+        try:
+            while not stop.is_set():
+                for key, task in list(running.items()):
+                    if task.done():
+                        del running[key]
+                        task.result()
+                capacity = self.settings.gateway.concurrency - len(running)
+                if capacity:
+                    messages = await self.conversations.messaging.list_pending_oldest(
+                        limit=capacity,
+                        distinct_conversations=True,
+                        exclude_conversations=tuple(running),
+                    )
+                    if stop.is_set():
                         break
-                if progressed:
-                    continue
+                    for message in messages:
+                        key = (
+                            message.transport,
+                            message.account,
+                            message.destination_id,
+                            message.thread_id,
+                        )
+                        if key not in running and len(running) < self.settings.gateway.concurrency:
+                            running[key] = asyncio.create_task(self._process_pending(message, stop))
+                await asyncio.wait(
+                    [stopped, *running.values()],
+                    timeout=self.settings.gateway.inbox_poll_seconds,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+        finally:
+            await _cancel_and_join([stopped, *running.values()])
+
+    async def _process_pending(self, message: InboundMessage, stop: asyncio.Event) -> None:
+        await self._process_conversation([message])
+        current = await self.conversations.messaging.get_inbox(message.id)
+        if current.status == "pending":
+            # A live claim/result gap may leave work pending. Do not spin on it.
             await _wait(stop, self.settings.gateway.inbox_poll_seconds)
 
     async def _execution_loop(self, stop: asyncio.Event) -> None:
+        async with asyncio.TaskGroup() as group:
+            for _ in range(self.settings.executions.concurrency):
+                group.create_task(self._execution_worker(stop))
+
+    async def _execution_worker(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
             await self.conversations.reconcile_handoffs()
-            completed = await self.dispatcher.worker_once(scope=self.profile_scope)
+            completed = await self.dispatcher.worker_once(scope=self.profile_scope, claim_limit=1)
             if not completed:
                 await _wait(stop, self.settings.executions.poll_seconds)
 
@@ -424,3 +466,21 @@ class GatewayService:
 async def _wait(stop: asyncio.Event, seconds: float) -> None:
     with suppress(TimeoutError):
         await asyncio.wait_for(stop.wait(), timeout=seconds)
+
+
+async def _cancel_and_join(tasks: list[asyncio.Task]) -> None:
+    """Settle every owned child, including during repeated cancellation."""
+
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    joined = asyncio.gather(*tasks, return_exceptions=True)
+    cancelled = False
+    while not joined.done():
+        try:
+            await asyncio.shield(joined)
+        except asyncio.CancelledError:
+            cancelled = True
+    joined.result()
+    if cancelled:
+        raise asyncio.CancelledError

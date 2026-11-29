@@ -276,3 +276,18 @@ def test_email_triage_discovery_explains_missing_integrations(tmp_path: Path) ->
     assert "--profile or --access-profile" in summary
     assert "step 'search': unknown tool 'gmail_search'" in details
     assert "foreach 'process' body step 'read'" in details
+
+
+@pytest.mark.parametrize("name", ["author-job", "author-workflow", "update-job", "update-workflow"])
+@pytest.mark.real_bundled_resources
+def test_authoring_guidance_does_not_reintroduce_project_bundle_ownership(name: str) -> None:
+    skill = discover_skills(profile_scope=SCOPE).get(f"bundled/{name}")
+    assert skill is not None
+    assert "projects are not\ndiscovery roots" in skill.body
+    for obsolete in (
+        "Prefer a project bundle",
+        "project-authored",
+        "project bundle",
+        "project workflow",
+    ):
+        assert obsolete not in skill.body

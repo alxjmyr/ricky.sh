@@ -97,10 +97,17 @@ class SessionArtifactStore:
             try:
                 await asyncio.shield(operation)
             except asyncio.CancelledError:
+                while not operation.done():
+                    with suppress(Exception, asyncio.CancelledError):
+                        await asyncio.shield(operation)
                 with suppress(Exception):
-                    await asyncio.shield(operation)
+                    operation.result()
+                cleanup = asyncio.create_task(asyncio.to_thread(self._remove_file, relative_path))
+                while not cleanup.done():
+                    with suppress(Exception, asyncio.CancelledError):
+                        await asyncio.shield(cleanup)
                 with suppress(Exception):
-                    await asyncio.to_thread(self._remove_file, relative_path)
+                    cleanup.result()
                 raise
 
             record = SessionArtifactRecord(

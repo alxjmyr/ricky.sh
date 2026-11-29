@@ -1399,3 +1399,182 @@ def test_background_handoff_requires_success_and_round_trips() -> None:
         )
     with pytest.raises(ValidationError):
         BackgroundHandoff(request_id="execution_one", title=" ")
+
+
+@pytest.mark.parametrize("interrupt", ["close", "cancel"])
+async def test_interrupted_batch_preserves_completed_result_and_observation(
+    tmp_path: Path,
+    interrupt: str,
+) -> None:
+    finished = asyncio.Event()
+    slow_joined = asyncio.Event()
+    calls: list[str] = []
+    observed = ImagePart(
+        artifact=MediaArtifactRef(
+            id="media_" + "a" * 32,
+            sha256="b" * 64,
+            byte_count=10,
+            width=2,
+            height=2,
+            source_label=ProfileLabel.owned_by("shared"),
+        )
+    )
+
+    class BatchParams(BaseModel):
+        model_config = ConfigDict(extra="forbid", strict=True)
+
+    class BatchTool:
+        name: ClassVar[str] = "fast"
+        description: ClassVar[str] = "Observe a controlled result."
+        Params: ClassVar[type[BaseModel]] = BatchParams
+        risk: ClassVar[Risk] = "read_only"
+
+        async def run(self, params: BaseModel, ctx: ToolContext) -> ToolResult:
+            calls.append(self.name)
+            if self.name == "fast":
+                return ToolResult(content="observed success", follow_up_media=[observed])
+            try:
+                await asyncio.Event().wait()
+            finally:
+                slow_joined.set()
+            raise AssertionError("blocked tool returned")
+
+    class SlowBatchTool(BatchTool):
+        name: ClassVar[str] = "slow"
+
+    settings = RickySettings()
+    session = AgentSession.create(settings, profile_scope=settings.resolve_profile_scope())
+    provider = FakeProvider(
+        [
+            [
+                MessageDone(
+                    message=Message(
+                        role="assistant",
+                        content=[
+                            ToolCallPart(id="fast-call", name="fast", args={}),
+                            ToolCallPart(id="slow-call", name="slow", args={}),
+                        ],
+                    )
+                )
+            ]
+        ]
+    )
+    loop = AgentLoop(
+        provider=provider,
+        registry=ToolRegistry([BatchTool(), SlowBatchTool()]),
+        settings=settings,
+        cwd=tmp_path,
+    )
+    stream = cast(AsyncGenerator[AgentEvent, None], loop.run_turn(session, "observe both"))
+
+    async def consume() -> None:
+        async for event in stream:
+            if isinstance(event, ToolCallFinishedEvent) and event.call_id == "fast-call":
+                finished.set()
+                if interrupt == "close":
+                    await stream.aclose()
+                    return
+
+    owner = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(finished.wait(), 2)
+        if interrupt == "cancel":
+            owner.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(owner, 2)
+    finally:
+        owner.cancel()
+        await asyncio.gather(owner, return_exceptions=True)
+        await stream.aclose()
+    results = [
+        part
+        for message in session.history
+        for part in message.content
+        if isinstance(part, ToolResultPart)
+    ]
+    assert [(result.call_id, result.is_error) for result in results] == [
+        ("fast-call", False),
+        ("slow-call", True),
+    ]
+    assert results[0].content == "observed success"
+    assert "outcome may be unknown" in results[1].content
+    assert session.history[-1].content[-1] == observed
+    assert slow_joined.is_set()
+    assert sorted(calls) == ["fast", "slow"]
+
+
+async def test_interrupted_permission_repairs_reused_call_id(tmp_path: Path) -> None:
+    settings = RickySettings()
+    session = AgentSession.create(settings, profile_scope=settings.resolve_profile_scope())
+    call = ToolCallPart(id="reused", name="run_shell", args={"command": "printf next"})
+    session.history = [
+        Message.text("user", "previous"),
+        Message(role="assistant", content=[call]),
+        Message(role="tool", content=[ToolResultPart(call_id="reused", content="previous result")]),
+        Message.text("assistant", "previous complete"),
+    ]
+
+    async def deny_with_cancellation(_event: PermissionRequestedEvent) -> PermissionResponse:
+        raise asyncio.CancelledError
+
+    loop = AgentLoop(
+        provider=FakeProvider([[MessageDone(message=Message(role="assistant", content=[call]))]]),
+        registry=ToolRegistry(builtin_tools()),
+        settings=settings,
+        permission_responder=deny_with_cancellation,
+        cwd=tmp_path,
+    )
+    events = await _collect_events(loop, session, "next")
+    assert events[-1].kind == "turn_finished" and events[-1].interrupted
+    assert (
+        len(
+            [
+                part
+                for message in session.history
+                for part in message.content
+                if isinstance(part, ToolResultPart)
+            ]
+        )
+        == 2
+    )
+    last = session.history[-1].content[0]
+    assert isinstance(last, ToolResultPart) and last.call_id == "reused" and last.is_error
+
+
+@pytest.mark.parametrize("with_call", [False, True])
+async def test_token_exhaustion_is_incomplete_and_never_dispatches_calls(
+    tmp_path: Path,
+    with_call: bool,
+) -> None:
+    settings = RickySettings()
+    session = AgentSession.create(settings, profile_scope=settings.resolve_profile_scope())
+    partial = Message.text("assistant", "Partial answer")
+    if with_call:
+        partial.content.append(
+            ToolCallPart(
+                id="truncated", name="write_file", args={"path": "must-not-exist", "content": "x"}
+            )
+        )
+    provider = FakeProvider(
+        [
+            [
+                MessageDone(
+                    message=partial,
+                    stop_reason="length",
+                    usage=Usage(prompt_tokens=5, completion_tokens=7),
+                )
+            ]
+        ]
+    )
+    loop = AgentLoop(
+        provider=provider, registry=ToolRegistry(builtin_tools()), settings=settings, cwd=tmp_path
+    )
+    events = await _collect_events(loop, session, "finish")
+    terminal = events[-1]
+    assert isinstance(terminal, TurnFinishedEvent)
+    assert terminal.error is not None and "token limit" in terminal.error
+    assert terminal.usage.total_tokens == 12
+    assert len(provider.requests) == 1
+    assert session.history[1] == partial
+    assert not (tmp_path / "must-not-exist").exists()
+    assert not any(event.kind == "tool_call_started" for event in events)

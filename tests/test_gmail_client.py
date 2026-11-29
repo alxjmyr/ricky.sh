@@ -324,6 +324,41 @@ async def test_pagination_follows_tokens_and_reports_cap() -> None:
     await client.aclose()
 
 
+async def test_bounded_pagination_keeps_cursor_after_partial_upstream_pages() -> None:
+    requests: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        token = request.url.params.get("pageToken", "")
+        requests.append((token, request.url.params["maxResults"]))
+        pages = {
+            "": {"messages": [{"id": "m1"}, {"id": "m2"}], "nextPageToken": "page-a"},
+            "page-a": {"messages": [{"id": "m3"}], "nextPageToken": "page-b"},
+            "page-b": {"messages": [{"id": "m4"}]},
+        }
+        return httpx.Response(200, json=pages[token])
+
+    client, _ = _client(handler)
+    try:
+        first = await client.call_paginated_result(
+            "personal", "messages", params={"maxResults": 3}, items_key="messages", max_items=3
+        )
+        assert [item["id"] for item in first.items] == ["m1", "m2", "m3"]
+        assert first.next_page_token == "page-b"
+        second = await client.call_paginated_result(
+            "personal",
+            "messages",
+            params={"maxResults": 3},
+            items_key="messages",
+            max_items=3,
+            page_token=first.next_page_token,
+        )
+        assert [item["id"] for item in second.items] == ["m4"]
+        assert second.next_page_token is None
+        assert requests == [("", "3"), ("page-a", "1"), ("page-b", "3")]
+    finally:
+        await client.aclose()
+
+
 async def test_label_cache_resolution_and_invalidation() -> None:
     calls = 0
 

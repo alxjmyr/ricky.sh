@@ -75,6 +75,56 @@ class FilterOperator:
         return ValueResult(value=kept)
 
 
+class UniqueParams(_Params):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    items: list[JsonValue]
+    path: str
+
+
+class UniqueOperator:
+    """Retain the first item for each exact JSON key, in source order."""
+
+    name: str = "unique"
+    Params: type[BaseModel] = UniqueParams
+    Result: type[BaseModel] = ValueResult
+
+    def run(self, params: BaseModel) -> BaseModel:
+        parsed = UniqueParams.model_validate(params)
+        seen: set[str] = set()
+        items: list[JsonValue] = []
+        for item in parsed.items:
+            key = json.dumps(_path(item, parsed.path), sort_keys=True, allow_nan=False)
+            if key not in seen:
+                seen.add(key)
+                items.append(item)
+        return ValueResult(value=items)
+
+
+class LookupParams(FilterParams):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class LookupOperator:
+    """Find one exact match; ambiguous or absent joins fail closed."""
+
+    name: str = "lookup"
+    Params: type[BaseModel] = LookupParams
+    Result: type[BaseModel] = ValueResult
+
+    def run(self, params: BaseModel) -> BaseModel:
+        parsed = LookupParams.model_validate(params)
+        key = json.dumps(parsed.equals, sort_keys=True, allow_nan=False)
+        matches = [
+            item
+            for item in parsed.items
+            if json.dumps(_path(item, parsed.path), sort_keys=True, allow_nan=False) == key
+        ]
+        if len(matches) != 1:
+            raise ValueError(f"lookup requires exactly one matching item; found {len(matches)}")
+        return ValueResult(value=matches[0])
+
+
 class PartitionParams(_Params):
     items: list[JsonValue]
     path: str
@@ -193,6 +243,8 @@ def default_operator_registry() -> DataOperatorRegistry:
         [
             ProjectOperator(),
             FilterOperator(),
+            UniqueOperator(),
+            LookupOperator(),
             PartitionOperator(),
             SortOperator(),
             LimitOperator(),

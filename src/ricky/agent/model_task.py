@@ -5,14 +5,28 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Collection
+from contextlib import suppress
 from typing import Literal
 
-from pydantic import BaseModel, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from ricky.llm.provider import Provider, collect
+from ricky.agent.context import (
+    DEFAULT_CONTEXT_CHAR_LIMIT,
+    measure_request_budget,
+    validate_request_budget,
+)
+from ricky.agent.context_types import SessionModelContext
+from ricky.config import ContextSettings
+from ricky.llm.provider import (
+    IncompleteResponseError,
+    Provider,
+    collect_response,
+    require_complete_response,
+)
 from ricky.llm.types import (
     CompletionRequest,
     Message,
+    MessageDone,
     TextPart,
     ToolCallPart,
     ToolResultPart,
@@ -40,6 +54,22 @@ class ModelTaskMetrics(BaseModel):
     tool_count: int
     message_count: int
     total_request_chars: int
+    requests: list[ModelTaskRequestMetric] = Field(default_factory=list)
+
+
+class ModelTaskRequestMetric(BaseModel):
+    """One complete provider request, including requests rejected by capacity checks."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    iteration: int
+    attempt: int
+    message_count: int
+    tool_count: int
+    serialized_chars: int
+    estimated_input_tokens: int
+    hard_input_tokens: int | None
+    admitted: bool
 
 
 class ModelTaskResult(BaseModel):
@@ -74,12 +104,14 @@ class ModelTaskFailure(Exception):
         attempts: int,
         iterations: int,
         usage: Usage,
+        metrics: ModelTaskMetrics | None = None,
     ) -> None:
         super().__init__(message)
         self.category = category
         self.attempts = attempts
         self.iterations = iterations
         self.usage = usage
+        self.metrics = metrics
 
 
 async def run_model_task(
@@ -94,6 +126,9 @@ async def run_model_task(
     retry_on: Collection[str] = ("invalid_output", "provider_error"),
     skill_body: str | None = None,
     max_result_chars: int = 120_000,
+    context_settings: ContextSettings | None = None,
+    model_context: SessionModelContext | None = None,
+    context_char_limit: int = DEFAULT_CONTEXT_CHAR_LIMIT,
 ) -> ModelTaskResult:
     """Run isolated one-request attempts until one strict result validates."""
 
@@ -104,9 +139,7 @@ async def run_model_task(
         instruction,
         inputs,
         result_schema_name,
-        result_schema,
         tool_count=0,
-        skill_body=skill_body,
     )
     for attempt in range(1, max_attempts + 1):
         validation_error = last_error if attempt > 1 else None
@@ -119,10 +152,29 @@ async def run_model_task(
             skill_body=skill_body,
             validation_error=validation_error,
         )
+        _admit_request(
+            request,
+            metrics,
+            iteration=attempt,
+            attempt=attempt,
+            usage=usage,
+            context_settings=context_settings,
+            model_context=model_context,
+            context_char_limit=context_char_limit,
+        )
         try:
-            message, request_usage = await collect(provider.stream(request))
+            response = await collect_response(provider.stream(request))
         except asyncio.CancelledError:
             raise
+        except IncompleteResponseError as exc:
+            raise ModelTaskFailure(
+                "invalid_output",
+                str(exc),
+                attempts=attempt,
+                iterations=attempt,
+                usage=usage,
+                metrics=metrics,
+            ) from exc
         except TimeoutError as exc:
             last_category = "timeout"
             last_error = str(exc) or "model request timed out"
@@ -133,6 +185,7 @@ async def run_model_task(
                     attempts=attempt,
                     iterations=attempt,
                     usage=usage,
+                    metrics=metrics,
                 ) from exc
             continue
         except Exception as exc:  # noqa: BLE001 - provider boundary becomes typed failure.
@@ -145,9 +198,14 @@ async def run_model_task(
                     attempts=attempt,
                     iterations=attempt,
                     usage=usage,
+                    metrics=metrics,
                 ) from exc
             continue
-        usage = _add_usage(usage, request_usage)
+        usage = _add_usage(usage, response.usage)
+        _require_task_completion(
+            response, attempts=attempt, iterations=attempt, usage=usage, metrics=metrics
+        )
+        message = response.message
         try:
             output = _validated_output(message, result_schema, max_result_chars)
         except (ValueError, SchemaValueError) as exc:
@@ -160,6 +218,7 @@ async def run_model_task(
                     attempts=attempt,
                     iterations=attempt,
                     usage=usage,
+                    metrics=metrics,
                 ) from exc
             continue
         return ModelTaskResult(
@@ -175,6 +234,7 @@ async def run_model_task(
         attempts=max_attempts,
         iterations=max_attempts,
         usage=usage,
+        metrics=metrics,
     )
 
 
@@ -193,6 +253,9 @@ async def run_agent_task(
     retry_on: Collection[str] = ("invalid_output", "provider_error"),
     skill_body: str | None = None,
     max_result_chars: int = 120_000,
+    context_settings: ContextSettings | None = None,
+    model_context: SessionModelContext | None = None,
+    context_char_limit: int = DEFAULT_CONTEXT_CHAR_LIMIT,
 ) -> ModelTaskResult:
     """Run one private bounded loop whose tools are prevalidated read-only."""
 
@@ -210,16 +273,33 @@ async def run_agent_task(
         instruction,
         inputs,
         result_schema_name,
-        result_schema,
         tool_count=len(tools),
-        skill_body=skill_body,
     )
     for iteration in range(1, max_iterations + 1):
         request = CompletionRequest(model=model, messages=list(messages), tools=tools)
+        _admit_request(
+            request,
+            metrics,
+            iteration=iteration,
+            attempt=attempts,
+            usage=usage,
+            context_settings=context_settings,
+            model_context=model_context,
+            context_char_limit=context_char_limit,
+        )
         try:
-            message, request_usage = await collect(provider.stream(request))
+            response = await collect_response(provider.stream(request))
         except asyncio.CancelledError:
             raise
+        except IncompleteResponseError as exc:
+            raise ModelTaskFailure(
+                "invalid_output",
+                str(exc),
+                attempts=attempts,
+                iterations=iteration,
+                usage=usage,
+                metrics=metrics,
+            ) from exc
         except TimeoutError as exc:
             if "timeout" not in retry_on or attempts >= max_attempts:
                 raise ModelTaskFailure(
@@ -228,6 +308,7 @@ async def run_agent_task(
                     attempts=attempts,
                     iterations=iteration,
                     usage=usage,
+                    metrics=metrics,
                 ) from exc
             attempts += 1
             messages = _messages(
@@ -246,6 +327,7 @@ async def run_agent_task(
                     attempts=attempts,
                     iterations=iteration,
                     usage=usage,
+                    metrics=metrics,
                 ) from exc
             attempts += 1
             messages = _messages(
@@ -256,18 +338,34 @@ async def run_agent_task(
                 validation_error=f"provider error: {_bounded_error(exc)}",
             )
             continue
-        usage = _add_usage(usage, request_usage)
+        usage = _add_usage(usage, response.usage)
+        _require_task_completion(
+            response, attempts=attempts, iterations=iteration, usage=usage, metrics=metrics
+        )
+        message = response.message
         calls = [part for part in message.content if isinstance(part, ToolCallPart)]
         if calls:
             messages.append(message)
             tasks = [asyncio.ensure_future(execute_tool(call)) for call in calls]
+            batch = asyncio.gather(*tasks)
             try:
-                results = await asyncio.gather(*tasks)
+                results = await asyncio.shield(batch)
             finally:
                 for task in tasks:
                     if not task.done():
                         task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+                joined = asyncio.gather(*tasks, return_exceptions=True)
+                cancelled = False
+                while not joined.done():
+                    try:
+                        await asyncio.shield(joined)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                joined.result()
+                with suppress(BaseException):
+                    batch.exception()
+                if cancelled:
+                    raise asyncio.CancelledError
             for call, result in zip(calls, results, strict=True):
                 messages.append(
                     Message(
@@ -293,6 +391,7 @@ async def run_agent_task(
                     attempts=invalid_results,
                     iterations=iteration,
                     usage=usage,
+                    metrics=metrics,
                 ) from exc
             messages.append(message)
             messages.append(
@@ -308,7 +407,7 @@ async def run_agent_task(
             usage=usage,
             attempts=max(attempts, invalid_results + 1),
             iterations=iteration,
-            metrics=metrics.model_copy(update={"message_count": len(messages) + 1}),
+            metrics=metrics,
         )
     raise ModelTaskFailure(
         "invalid_output",
@@ -316,6 +415,7 @@ async def run_agent_task(
         attempts=max(attempts, invalid_results + 1),
         iterations=max_iterations,
         usage=usage,
+        metrics=metrics,
     )
 
 
@@ -391,10 +491,8 @@ def _metrics(
     instruction: str,
     inputs: dict[str, JsonValue],
     result_schema_name: str,
-    result_schema: ResultSchema,
     *,
     tool_count: int,
-    skill_body: str | None,
 ) -> ModelTaskMetrics:
     input_metrics = [
         InputMetric(
@@ -404,27 +502,82 @@ def _metrics(
         )
         for name, value in inputs.items()
     ]
-    messages = _messages(
-        instruction=instruction,
-        inputs=inputs,
-        result_schema=result_schema,
-        skill_body=skill_body,
-        validation_error=None,
-    )
-    total = sum(
-        len(part.text)
-        for message in messages
-        for part in message.content
-        if isinstance(part, TextPart)
-    )
     return ModelTaskMetrics(
         instruction_chars=len(instruction),
         inputs=input_metrics,
         result_schema_name=result_schema_name,
         tool_count=tool_count,
-        message_count=2,
-        total_request_chars=total,
+        message_count=0,
+        total_request_chars=0,
     )
+
+
+def _admit_request(
+    request: CompletionRequest,
+    metrics: ModelTaskMetrics,
+    *,
+    iteration: int,
+    attempt: int,
+    usage: Usage,
+    context_settings: ContextSettings | None,
+    model_context: SessionModelContext | None,
+    context_char_limit: int,
+) -> None:
+    measurement = measure_request_budget(
+        request,
+        settings=context_settings or ContextSettings(),
+        model_context=model_context or SessionModelContext(),
+    )
+    error: ValueError | None = None
+    try:
+        validate_request_budget(measurement, char_limit=context_char_limit)
+    except ValueError as exc:
+        error = exc
+    metrics.requests.append(
+        ModelTaskRequestMetric(
+            iteration=iteration,
+            attempt=attempt,
+            message_count=len(request.messages),
+            tool_count=len(request.tools),
+            serialized_chars=measurement.serialized_chars,
+            estimated_input_tokens=measurement.estimated_input_tokens,
+            hard_input_tokens=measurement.budget.hard_input_tokens,
+            admitted=error is None,
+        )
+    )
+    if error is not None:
+        raise ModelTaskFailure(
+            "provider_error",
+            f"Workflow request rejected before dispatch: {error}",
+            attempts=attempt,
+            iterations=iteration,
+            usage=usage,
+            metrics=metrics,
+        ) from error
+    metrics.message_count = len(request.messages)
+    metrics.total_request_chars += measurement.serialized_chars
+
+
+def _require_task_completion(
+    response: MessageDone,
+    *,
+    attempts: int,
+    iterations: int,
+    usage: Usage,
+    metrics: ModelTaskMetrics,
+) -> None:
+    try:
+        require_complete_response(response)
+    except IncompleteResponseError as exc:
+        # A truncated private result is never a reason to replay prior tool work.
+        raise ModelTaskFailure(
+            "invalid_output",
+            str(exc),
+            attempts=attempts,
+            iterations=iterations,
+            usage=usage,
+            metrics=metrics,
+        ) from exc
 
 
 def _bounded_error(error: BaseException, *, limit: int = 1_000) -> str:

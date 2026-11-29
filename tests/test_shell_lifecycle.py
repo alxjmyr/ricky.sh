@@ -69,6 +69,27 @@ def context(tmp_path: Path) -> ToolContext:
     )
 
 
+async def test_shell_drains_both_pipes_with_bounded_head_tail_output(tmp_path: Path) -> None:
+    ctx = context(tmp_path)
+    ctx.settings.shell_output_byte_limit = 1_024
+    script = (
+        "import os\n"
+        "os.write(1, b'H' + b'x' * 8190 + b'T')\n"
+        "os.write(2, b'E' + b'y' * 8190 + b'Z')\n"
+    )
+    result = await RunShellTool().run(
+        RunShellParams(command=shlex.join([sys.executable, "-c", script])), ctx
+    )
+    assert not result.is_error
+    assert "Incomplete output: 15360 bytes" in result.content
+    assert "stdout:\nH" in result.content and "T\nstderr:\nE" in result.content
+    assert result.content.endswith("Z")
+    assert len(result.content) < 2_000
+    assert result.effect_receipt is not None
+    assert result.effect_receipt.disposition == "performed"
+    assert result.effect_receipt.provider_reference == "exit:0"
+
+
 async def test_open_view_returns_through_shell_while_desktop_browser_stays_alive(
     bundled_root: Path, tmp_path: Path
 ) -> None:

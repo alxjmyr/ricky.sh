@@ -227,6 +227,12 @@ account for this data. Each assembly refreshes the clock and current context sou
 cache reuse never freezes memory, skills, policy, or time. Runtime data is not added
 to canonical session history or Claude Code's conversation replay digest.
 
+Memory reads validate scoped note freshness across runtimes and retain cached bodies
+only while file identity is unchanged. Tool-batch interruption preserves completed
+results and attached observations before repairing unresolved call occurrences;
+repeated provider call IDs do not identify the same occurrence. Token-exhausted
+responses retain partial evidence but do not establish turn or summary completion.
+
 Provider session affinity uses the existing canonical session identity when supported:
 OpenRouter transmits it as `session_id`; Claude Code retains its existing native
 session mapping. Rebuilding a gateway runtime preserves the identity; a new session
@@ -306,6 +312,9 @@ metadata-only omission markers and never materializes pixels.
 Workflow model and agent steps do not inherit ordinary chat context. They
 receive only declared inputs, a result schema, an optional named skill body,
 and, for agent steps, the compiled read-only tool set.
+Their complete canonical requests use the same character/token budget calculations,
+including tool schemas and output reserve. Overflow is rejected before dispatch;
+private-task diagnostics account for every admitted request and rejected attempt.
 
 Typed `AgentEvent` values are runtime observations consumed by interfaces and
 transcript writers. They are not an event list on `AgentSession`; each durable
@@ -455,6 +464,9 @@ durable evidence shows nothing observable; otherwise it becomes `uncertain` or
   turns. It also composes recovery, health, audit, and retention through each
   subsystem's public API. The external supervisor restarts the process; Ricky's
   stores determine safe recovery.
+  Independent conversation and execution workers refill released capacity without
+  waiting for the slowest member of a batch. Foreground turns remain FIFO within
+  each conversation. Child failure and shutdown cancel and join owned siblings.
 
 ## Changing the architecture
 

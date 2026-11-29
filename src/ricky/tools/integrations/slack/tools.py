@@ -520,6 +520,12 @@ class ReadThreadParams(BaseModel):
     channel: str = Field(description=CHANNEL_ARG_HELP)
     thread_ts: str = Field(description="ts of the thread's root message (from a prior read).")
     limit: int = Field(default=50, ge=1, le=200, description="Maximum replies to fetch.")
+    cursor: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=4096,
+        description="next_cursor from the preceding page of this same thread.",
+    )
 
 
 class SlackReadThreadTool(_SlackReadTool):
@@ -537,9 +543,16 @@ class SlackReadThreadTool(_SlackReadTool):
     async def run(self, params: BaseModel, ctx: ToolContext) -> ToolResult:
         args = ReadThreadParams.model_validate(params)
         channel = await resolve_channel(self._client, args.channel)
+        request: dict[str, object] = {
+            "channel": channel.id,
+            "ts": args.thread_ts,
+            "limit": args.limit,
+        }
+        if args.cursor is not None:
+            request["cursor"] = args.cursor
         payload = await self._client.call(
             "conversations.replies",
-            {"channel": channel.id, "ts": args.thread_ts, "limit": args.limit},
+            request,
         )
         users, _ = await self._client.users()
         messages = [
@@ -547,13 +560,21 @@ class SlackReadThreadTool(_SlackReadTool):
             for item in payload.get("messages") or []
         ]
         label = f"#{channel.name}" if channel.name else channel.id
+        cursor = str((payload.get("response_metadata") or {}).get("next_cursor") or "")
+        continuation = (
+            "\n[More thread messages remain. Repeat slack_read_thread with the same "
+            f"channel and thread_ts, cursor={json.dumps(cursor)}.]"
+            if cursor
+            else ""
+        )
         return ToolResult(
             content=render_messages(
                 messages,
                 users,
                 heading=f"Thread {args.thread_ts} in {label}:",
-                truncated=bool(payload.get("has_more")),
+                truncated=bool(payload.get("has_more") or cursor),
             )
+            + continuation
         )
 
 

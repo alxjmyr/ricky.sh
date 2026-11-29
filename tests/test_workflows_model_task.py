@@ -7,12 +7,15 @@ from collections.abc import AsyncIterator
 
 import pytest
 
+from ricky.agent.context import serialize_canonical_request
+from ricky.agent.context_types import SessionModelContext
 from ricky.agent.model_task import (
     ModelTaskFailure,
     ToolExecutionResult,
     run_agent_task,
     run_model_task,
 )
+from ricky.config import ContextSettings
 from ricky.llm import (
     CompletionRequest,
     Message,
@@ -425,3 +428,369 @@ async def test_agent_task_retries_timeout_only_when_declared() -> None:
     assert result.output == {"category": "keep", "nested": {"score": 2}}
     assert result.attempts == 2
     assert len(provider.requests) == 2
+
+
+@pytest.mark.parametrize("agent", [False, True])
+async def test_truncated_private_result_fails_without_retry_and_retains_usage(agent: bool) -> None:
+    response = _done('{"category":"keep","nested":{"score":2}}').model_copy(
+        update={"stop_reason": "length"}
+    )
+    provider = ScriptedProvider([response, _done('{"category":"drop","nested":{"score":1}}')])
+
+    async def unexpected_tool(_call: ToolCallPart) -> ToolExecutionResult:
+        raise AssertionError("truncated result must not dispatch")
+
+    with pytest.raises(ModelTaskFailure, match="token limit") as failed:
+        if agent:
+            await run_agent_task(
+                provider=provider,
+                model="model",
+                instruction="Return data.",
+                inputs={},
+                result_schema_name="classification",
+                result_schema=_schema(),
+                tools=[],
+                execute_tool=unexpected_tool,
+                max_iterations=3,
+                max_attempts=3,
+            )
+        else:
+            await run_model_task(
+                provider=provider,
+                model="model",
+                instruction="Return data.",
+                inputs={},
+                result_schema_name="classification",
+                result_schema=_schema(),
+                max_attempts=3,
+            )
+    assert failed.value.category == "invalid_output"
+    assert failed.value.usage.total_tokens == 5
+    assert failed.value.metrics is not None
+    assert len(failed.value.metrics.requests) == 1
+    assert len(provider.requests) == 1
+
+
+@pytest.mark.parametrize("tool_schema", [False, True])
+async def test_private_context_limit_accounts_for_tools_before_dispatch(tool_schema: bool) -> None:
+    provider = ScriptedProvider([])
+
+    async def no_tool(_call: ToolCallPart) -> ToolExecutionResult:
+        raise AssertionError("request must be rejected before tool use")
+
+    with pytest.raises(ModelTaskFailure, match="before dispatch") as failed:
+        if tool_schema:
+            await run_agent_task(
+                provider=provider,
+                model="model",
+                instruction="Read.",
+                inputs={},
+                result_schema_name="classification",
+                result_schema=_schema(),
+                tools=[
+                    ToolSpec(
+                        name="reader",
+                        description="Read.",
+                        parameters={
+                            "type": "object",
+                            "description": "schema detail " * 200,
+                        },
+                    )
+                ],
+                execute_tool=no_tool,
+                max_iterations=2,
+                max_attempts=3,
+                context_char_limit=1500,
+            )
+        else:
+            await run_model_task(
+                provider=provider,
+                model="model",
+                instruction="Read.",
+                inputs={"text": "input " * 400},
+                result_schema_name="classification",
+                result_schema=_schema(),
+                max_attempts=3,
+                context_char_limit=1500,
+            )
+    assert provider.requests == []
+    assert failed.value.metrics is not None
+    metric = failed.value.metrics.requests[0]
+    assert not metric.admitted and metric.serialized_chars > 1500
+    assert failed.value.metrics.total_request_chars == 0
+
+
+async def test_agent_context_growth_is_rejected_before_second_provider_request() -> None:
+    provider = ScriptedProvider(
+        [
+            MessageDone(
+                message=Message(
+                    role="assistant",
+                    content=[
+                        ToolCallPart(id="read", name="reader", args={}),
+                    ],
+                ),
+                usage=Usage(prompt_tokens=2, completion_tokens=3),
+            )
+        ]
+    )
+    calls: list[str] = []
+
+    async def execute(call: ToolCallPart) -> ToolExecutionResult:
+        calls.append(call.id)
+        return ToolExecutionResult(content="evidence " * 1000)
+
+    with pytest.raises(ModelTaskFailure, match="input budget") as failed:
+        await run_agent_task(
+            provider=provider,
+            model="model",
+            instruction="Investigate.",
+            inputs={},
+            result_schema_name="classification",
+            result_schema=_schema(),
+            tools=[ToolSpec(name="reader", description="Read.", parameters={})],
+            execute_tool=execute,
+            max_iterations=4,
+            max_attempts=3,
+            context_settings=ContextSettings(
+                chars_per_token=1, response_reserve_tokens=100, safety_margin_tokens=100
+            ),
+            model_context=SessionModelContext(context_window_tokens=2500),
+        )
+    assert calls == ["read"] and len(provider.requests) == 1
+    assert failed.value.usage.total_tokens == 5
+    metrics = failed.value.metrics
+    assert metrics is not None
+    assert [item.admitted for item in metrics.requests] == [True, False]
+    assert metrics.requests[1].hard_input_tokens == 2300
+    assert metrics.requests[1].message_count == 4
+    assert metrics.total_request_chars == len(serialize_canonical_request(provider.requests[0]))
+
+
+async def test_private_metrics_measure_every_actual_request_including_repair() -> None:
+    provider = ScriptedProvider(
+        [_done("not JSON"), _done('{"category":"keep","nested":{"score":2}}')]
+    )
+    result = await run_model_task(
+        provider=provider,
+        model="model",
+        instruction="Classify.",
+        inputs={"record": "one"},
+        result_schema_name="classification",
+        result_schema=_schema(),
+        max_attempts=2,
+    )
+    sizes = [len(serialize_canonical_request(request)) for request in provider.requests]
+    assert [metric.serialized_chars for metric in result.metrics.requests] == sizes
+    assert [metric.iteration for metric in result.metrics.requests] == [1, 2]
+    assert result.metrics.total_request_chars == sum(sizes)
+    assert result.metrics.message_count == len(provider.requests[-1].messages)
+    assert sizes[1] > sizes[0]
+
+
+async def test_truncated_agent_tool_request_never_dispatches_or_retries() -> None:
+    provider = ScriptedProvider(
+        [
+            MessageDone(
+                message=Message(
+                    role="assistant",
+                    content=[
+                        ToolCallPart(id="truncated", name="reader", args={}),
+                    ],
+                ),
+                stop_reason="length",
+            )
+        ]
+    )
+
+    async def no_tool(_call: ToolCallPart) -> ToolExecutionResult:
+        raise AssertionError("truncated tool calls must not execute")
+
+    with pytest.raises(ModelTaskFailure, match="token limit"):
+        await run_agent_task(
+            provider=provider,
+            model="model",
+            instruction="Read.",
+            inputs={},
+            result_schema_name="classification",
+            result_schema=_schema(),
+            tools=[ToolSpec(name="reader", description="Read.", parameters={})],
+            execute_tool=no_tool,
+            max_iterations=3,
+            max_attempts=3,
+        )
+    assert len(provider.requests) == 1
+
+
+async def test_agent_repair_history_must_fit_before_dispatch() -> None:
+    provider = ScriptedProvider([_done("invalid result " * 1000)])
+
+    async def no_tool(_call: ToolCallPart) -> ToolExecutionResult:
+        raise AssertionError("no tools expected")
+
+    with pytest.raises(ModelTaskFailure, match="character limit") as failed:
+        await run_agent_task(
+            provider=provider,
+            model="model",
+            instruction="Classify.",
+            inputs={},
+            result_schema_name="classification",
+            result_schema=_schema(),
+            tools=[],
+            execute_tool=no_tool,
+            max_iterations=3,
+            max_attempts=3,
+            context_char_limit=3000,
+        )
+    assert len(provider.requests) == 1
+    assert failed.value.metrics is not None
+    assert [metric.admitted for metric in failed.value.metrics.requests] == [True, False]
+    assert failed.value.metrics.requests[-1].message_count == 4
+
+
+@pytest.mark.parametrize("agent", [False, True])
+async def test_private_task_rejects_eof_without_terminal_event_without_retry(agent: bool) -> None:
+    from ricky.llm import TextDelta
+
+    class UnterminatedProvider(ScriptedProvider):
+        async def stream(self, request: CompletionRequest) -> AsyncIterator[StreamEvent]:
+            self.requests.append(request)
+            yield TextDelta(delta='{"category":"keep","nested":{"score":2}}')
+
+    provider = UnterminatedProvider([])
+
+    async def no_tool(_call: ToolCallPart) -> ToolExecutionResult:
+        raise AssertionError("no tool request expected")
+
+    with pytest.raises(ModelTaskFailure, match="terminal") as failure:
+        if agent:
+            await run_agent_task(
+                provider=provider,
+                model="model",
+                instruction="Classify.",
+                inputs={},
+                result_schema_name="classification",
+                result_schema=_schema(),
+                tools=[],
+                execute_tool=no_tool,
+                max_iterations=3,
+                max_attempts=3,
+            )
+        else:
+            await run_model_task(
+                provider=provider,
+                model="model",
+                instruction="Classify.",
+                inputs={},
+                result_schema_name="classification",
+                result_schema=_schema(),
+                max_attempts=3,
+            )
+    assert failure.value.category == "invalid_output"
+    assert len(provider.requests) == 1
+
+
+async def test_private_tool_batch_repeated_cancellation_joins_child_cleanup() -> None:
+    started, cleaning, release, finished = (
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
+    provider = ScriptedProvider(
+        [
+            MessageDone(
+                message=Message(
+                    role="assistant",
+                    content=[
+                        ToolCallPart(id="blocked", name="reader", args={}),
+                    ],
+                )
+            )
+        ]
+    )
+
+    async def execute(_call: ToolCallPart) -> ToolExecutionResult:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+            finished.set()
+        raise AssertionError("blocked reader returned")
+
+    owner = asyncio.create_task(
+        run_agent_task(
+            provider=provider,
+            model="model",
+            instruction="Read.",
+            inputs={},
+            result_schema_name="classification",
+            result_schema=_schema(),
+            tools=[ToolSpec(name="reader", description="Read.", parameters={})],
+            execute_tool=execute,
+            max_iterations=2,
+            max_attempts=1,
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        owner.cancel()
+        await asyncio.wait_for(cleaning.wait(), 2)
+        owner.cancel()
+        await asyncio.sleep(0)
+        assert not owner.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(owner, 2)
+        assert finished.is_set()
+    finally:
+        release.set()
+        owner.cancel()
+        await asyncio.gather(owner, return_exceptions=True)
+
+
+async def test_unterminated_agent_response_does_not_replay_completed_reads() -> None:
+    from ricky.llm import TextDelta
+
+    class UnterminatedAfterRead(ScriptedProvider):
+        async def stream(self, request: CompletionRequest) -> AsyncIterator[StreamEvent]:
+            self.requests.append(request)
+            if len(self.requests) == 1:
+                yield MessageDone(
+                    message=Message(
+                        role="assistant",
+                        content=[
+                            ToolCallPart(id="read", name="reader", args={}),
+                        ],
+                    ),
+                    usage=Usage(prompt_tokens=3, completion_tokens=2),
+                )
+            else:
+                yield TextDelta(delta='{"category":"keep","nested":{"score":2}}')
+
+    provider = UnterminatedAfterRead([])
+    calls: list[str] = []
+
+    async def execute(call: ToolCallPart) -> ToolExecutionResult:
+        calls.append(call.id)
+        return ToolExecutionResult(content="observed evidence")
+
+    with pytest.raises(ModelTaskFailure, match="terminal") as failed:
+        await run_agent_task(
+            provider=provider,
+            model="model",
+            instruction="Read then classify.",
+            inputs={},
+            result_schema_name="classification",
+            result_schema=_schema(),
+            tools=[ToolSpec(name="reader", description="Read.", parameters={})],
+            execute_tool=execute,
+            max_iterations=5,
+            max_attempts=3,
+        )
+    assert calls == ["read"]
+    assert len(provider.requests) == 2
+    assert failed.value.category == "invalid_output"
+    assert failed.value.usage.total_tokens == 5

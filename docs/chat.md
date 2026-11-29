@@ -81,6 +81,10 @@ tool calls, and a later answer, each model response appears in sequence around t
 
 If a provider fails or a turn is interrupted after returning partial text, chat preserves that text
 and labels it as a partial response. Redirected output omits transient indicators.
+If the model reaches its output token limit, Ricky reports incomplete work and preserves
+the partial response. It does not execute truncated tool calls or automatically retry the response.
+Interrupting a tool batch preserves results and observations from tools that already completed;
+unfinished calls remain uncertain until their state is checked.
 
 ## Work with project and host files
 
@@ -264,7 +268,8 @@ verbatim, including the user request that started the retained work. Long turns 
 between completed tool batches; tool calls, their results, and attached observations stay together.
 Large prefixes can require multiple summary requests and incur additional model usage.
 
-Ricky validates the result before recording a checkpoint. If compaction fails or cannot reduce
+Ricky validates the result before recording a checkpoint and rejects summaries cut short by
+the model's output token limit. If compaction fails or cannot reduce
 context enough to fit its limits, the previous context remains active. Original history remains
 available as evidence within the session. After an automatic attempt fails, Ricky continues only
 if the request still fits its hard limits. It does not repeat the attempt against unchanged history

@@ -9,6 +9,7 @@ import sqlite3
 import stat
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -99,6 +100,40 @@ async def test_session_reads_and_lists_enforce_profile_scope(tmp_path: Path) -> 
         await store.acquire(session.id, "personal-worker", scope=personal)
     assert await store.list(scope=personal) == []
     assert (await store.get(session.id, scope=cross_profile)).session == session
+
+
+async def test_metadata_queries_only_deserialize_selected_accessible_sessions(
+    tmp_path: Path,
+) -> None:
+    store, settings = await _store(tmp_path)
+    personal = ProfileScope.create("personal")
+    work = ProfileScope.create("work")
+    selected = await store.create(
+        AgentSession.create(settings, profile_scope=personal), scope=personal
+    )
+    for _ in range(12):
+        await store.create(AgentSession.create(settings, profile_scope=work), scope=work)
+    with patch.object(store, "_stored_session", wraps=store._stored_session) as parse:
+        result = await store.list(scope=personal, limit=1)
+        assert [item.session.id for item in result] == [selected.session.id]
+        assert parse.call_count == 1
+    with patch.object(store, "_stored_session", wraps=store._stored_session) as parse:
+        assert await store.session_counts(scope=personal) == {"active": 1}
+        assert parse.call_count == 0
+
+
+async def test_session_counts_rejects_corrupt_status_without_parsing_history(
+    tmp_path: Path,
+) -> None:
+    store, settings = await _store(tmp_path)
+    await store.create(AgentSession.create(settings, profile_scope=SCOPE), scope=SCOPE)
+    with sqlite3.connect(store.db_path) as connection:
+        connection.execute("PRAGMA ignore_check_constraints = ON")
+        connection.execute("UPDATE sessions SET status = 'unknown'")
+    with patch.object(store, "_stored_session", wraps=store._stored_session) as parse:
+        with pytest.raises(SessionSchemaError, match="status"):
+            await store.session_counts(scope=SCOPE)
+        assert parse.call_count == 0
 
 
 async def test_lease_is_exclusive_and_expired_worker_is_fenced(tmp_path: Path) -> None:

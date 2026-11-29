@@ -731,6 +731,35 @@ async def test_read_thread_renders_root_and_replies(tmp_path: Path) -> None:
     assert result.content.index("root") < result.content.index("reply")
 
 
+async def test_read_thread_can_continue_after_maximum_page(tmp_path: Path) -> None:
+    def replies(args):
+        if args.get("cursor") == "later":
+            return ok(messages=[{"ts": "201.0", "text": "Final decision", "user": "U1"}])
+        return ok(
+            messages=[{"ts": f"{i}.0", "text": f"Message {i}", "user": "U1"} for i in range(200)],
+            has_more=True,
+            response_metadata={"next_cursor": "later"},
+        )
+
+    fake = FakeSlack({"conversations.replies": replies})
+    client = fake.client()
+    tool = SlackReadThreadTool(client)
+    try:
+        first = await tool.run(
+            ReadThreadParams(channel="C1", thread_ts="0.0", limit=200), _ctx(tmp_path)
+        )
+        assert 'cursor="later"' in first.content
+        last = await tool.run(
+            ReadThreadParams(channel="C1", thread_ts="0.0", limit=200, cursor="later"),
+            _ctx(tmp_path),
+        )
+        assert "Final decision" in last.content
+        assert "Message 199" not in last.content
+        assert "truncated" not in last.content
+    finally:
+        await client.aclose()
+
+
 async def test_send_posts_json_root_and_thread(tmp_path: Path) -> None:
     fake = FakeSlack({"chat.postMessage": ok(ts="99.1", channel="C1")})
     tool = SlackSendMessageTool(fake.client())

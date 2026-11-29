@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from pathlib import Path
 from typing import ClassVar
 
@@ -11,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ricky.permissions.types import GrantScope
 from ricky.tools.base import EffectReceipt, Risk, ToolContext, ToolResult, make_effect_identity
+from ricky.tools.builtin._file_operations import read_operation
 from ricky.tools.paths import (
     display_path,
     is_workspace_path,
@@ -55,11 +55,7 @@ class ReadFileTool:
     async def run(self, params: BaseModel, ctx: ToolContext) -> ToolResult:
         args = ReadFileParams.model_validate(params)
         path = resolve_host_path(ctx.cwd, args.path)
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        start = args.offset - 1
-        selected = lines[start : start + args.limit]
-        content = "\n".join(f"{start + index + 1}: {line}" for index, line in enumerate(selected))
-        return ToolResult(content=content or "[empty]")
+        return await read_operation(ctx, "read", path, offset=args.offset, limit=args.limit)
 
 
 class WriteFileParams(BaseModel):
@@ -210,13 +206,7 @@ class ListDirTool:
     async def run(self, params: BaseModel, ctx: ToolContext) -> ToolResult:
         args = ListDirParams.model_validate(params)
         path = resolve_host_path(ctx.cwd, args.path)
-        entries = []
-        for child in sorted(path.iterdir(), key=lambda item: item.name):
-            if not args.include_hidden and child.name.startswith("."):
-                continue
-            suffix = "/" if child.is_dir() else ""
-            entries.append(f"{child.name}{suffix}")
-        return ToolResult(content="\n".join(entries) or "[empty]")
+        return await read_operation(ctx, "list", path, include_hidden=args.include_hidden)
 
 
 class GlobSearchParams(BaseModel):
@@ -265,19 +255,14 @@ class GlobSearchTool:
     async def run(self, params: BaseModel, ctx: ToolContext) -> ToolResult:
         args = GlobSearchParams.model_validate(params)
         resolved_glob = resolve_host_glob(ctx.cwd, args.pattern)
-        matches = []
-        for path in sorted(resolved_glob.root.glob(resolved_glob.pattern)):
-            resolved = path.resolve()
-            if not resolved.is_relative_to(resolved_glob.root):
-                continue
-            rel = display_path(ctx.cwd, resolved)
-            scoped = resolved.relative_to(resolved_glob.root)
-            if not args.include_hidden and any(part.startswith(".") for part in scoped.parts):
-                continue
-            matches.append(rel)
-            if len(matches) >= args.max_results:
-                break
-        return ToolResult(content="\n".join(matches) or "[no matches]")
+        return await read_operation(
+            ctx,
+            "glob",
+            resolved_glob.root,
+            pattern=resolved_glob.pattern,
+            include_hidden=args.include_hidden,
+            max_results=args.max_results,
+        )
 
 
 class GrepSearchParams(BaseModel):
@@ -320,27 +305,15 @@ class GrepSearchTool:
 
     async def run(self, params: BaseModel, ctx: ToolContext) -> ToolResult:
         args = GrepSearchParams.model_validate(params)
-        pattern = re.compile(args.regex)
         root = resolve_host_path(ctx.cwd, args.path)
-        files = [root] if root.is_file() else [path for path in root.rglob("*") if path.is_file()]
-        matches: list[str] = []
-        for path in sorted(files):
-            resolved = path.resolve()
-            if root.is_dir() and not resolved.is_relative_to(root):
-                continue
-            rel = display_path(ctx.cwd, resolved)
-            scoped = resolved.relative_to(root) if root.is_dir() else Path(resolved.name)
-            if not args.include_hidden and any(part.startswith(".") for part in scoped.parts):
-                continue
-            for line_number, line in enumerate(
-                resolved.read_text(encoding="utf-8", errors="replace").splitlines(),
-                start=1,
-            ):
-                if pattern.search(line):
-                    matches.append(f"{rel}:{line_number}: {line}")
-                    if len(matches) >= args.max_results:
-                        return ToolResult(content="\n".join(matches))
-        return ToolResult(content="\n".join(matches) or "[no matches]")
+        return await read_operation(
+            ctx,
+            "grep",
+            root,
+            regex=args.regex,
+            include_hidden=args.include_hidden,
+            max_results=args.max_results,
+        )
 
 
 def _sha256(value: str) -> str:

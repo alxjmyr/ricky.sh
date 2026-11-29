@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from ricky.tools.integrations.gmail.mime import attachment_parts, extract_body_text
+from ricky.tools.integrations.gmail.mime import attachment_parts, extract_complete_body_text
 
 
 class GmailLabel(BaseModel):
@@ -44,6 +44,9 @@ class GmailMessage(BaseModel):
     subject: str = ""
     snippet: str = ""
     body_text: str = ""
+    body_offset: int = Field(default=0, ge=0)
+    body_total_chars: int = Field(default=0, ge=0)
+    body_next_offset: int | None = Field(default=None, ge=0)
     attachments: list[GmailAttachmentMeta] = Field(default_factory=list)
     message_id_header: str = ""
 
@@ -53,10 +56,13 @@ class GmailMessage(BaseModel):
         payload: dict[str, Any],
         *,
         body_char_limit: int = 20_000,
+        body_offset: int = 0,
     ) -> GmailMessage:
         message_id = str(payload.get("id") or "")
         mime_payload = payload.get("payload") or {}
         headers = _headers(mime_payload)
+        body = extract_complete_body_text(mime_payload)
+        end = min(len(body), body_offset + body_char_limit)
         return cls(
             id=message_id,
             thread_id=str(payload.get("threadId") or ""),
@@ -67,7 +73,10 @@ class GmailMessage(BaseModel):
             cc=_address_list(headers.get("cc", "")),
             subject=headers.get("subject", ""),
             snippet=str(payload.get("snippet") or ""),
-            body_text=extract_body_text(mime_payload, char_limit=body_char_limit),
+            body_text=body[body_offset:end],
+            body_offset=body_offset,
+            body_total_chars=len(body),
+            body_next_offset=end if end < len(body) else None,
             attachments=[
                 GmailAttachmentMeta(message_id=message_id, **metadata)
                 for metadata in attachment_parts(mime_payload)
@@ -105,6 +114,7 @@ class GmailSearchResult(BaseModel):
     account: str
     messages: list[GmailMessage]
     truncated: bool = False
+    next_page_token: str | None = None
 
 
 class GmailThreadResult(BaseModel):

@@ -30,10 +30,10 @@ class DurableTaskPoolAdapter:
         now = (now or datetime.now(UTC)).astimezone(UTC)
         deduplicated: dict[tuple[str, int], tuple[tuple[object, ...], DurableTask]] = {}
         for source in sources:
-            tasks: list[DurableTask] = []
             offset = 0
-            while offset < total_limit:
-                page_limit = min(task_store.search_limit, total_limit - offset)
+            eligible: list[tuple[tuple[object, ...], DurableTask]] = []
+            while True:
+                page_limit = task_store.search_limit
                 page = await task_store.search(
                     TaskSearchQuery(
                         text=source.text,
@@ -51,38 +51,37 @@ class DurableTaskPoolAdapter:
                         offset=offset,
                     )
                 )
-                tasks.extend(page)
+                for task in page:
+                    consideration = await job_store.consideration(
+                        job_name, task.id, task.revision, scope=profile_scope
+                    )
+                    if consideration is not None:
+                        disposition, considered_at = consideration
+                        if (
+                            disposition == "not_actionable"
+                            and considered_at + timedelta(hours=source.reconsider_after_hours) > now
+                        ):
+                            continue
+                    fresh = consideration is None
+                    considered_at = (
+                        consideration[1]
+                        if consideration is not None
+                        else datetime.min.replace(tzinfo=UTC)
+                    )
+                    due = task.due_at is not None and task.due_at <= now
+                    rank = (
+                        0 if due else 1,
+                        -task.priority,
+                        0 if fresh else 1,
+                        considered_at,
+                        task.id,
+                    )
+                    eligible.append((rank, task))
+                eligible.sort(key=lambda pair: pair[0])
+                del eligible[source.limit :]
                 if len(page) < page_limit:
                     break
                 offset += len(page)
-            eligible: list[tuple[tuple[object, ...], DurableTask]] = []
-            for task in tasks:
-                consideration = await job_store.consideration(
-                    job_name, task.id, task.revision, scope=profile_scope
-                )
-                if consideration is not None:
-                    disposition, considered_at = consideration
-                    if (
-                        disposition == "not_actionable"
-                        and considered_at + timedelta(hours=source.reconsider_after_hours) > now
-                    ):
-                        continue
-                fresh = consideration is None
-                considered_at = (
-                    consideration[1]
-                    if consideration is not None
-                    else datetime.min.replace(tzinfo=UTC)
-                )
-                due = task.due_at is not None and task.due_at <= now
-                rank = (
-                    0 if due else 1,
-                    -task.priority,
-                    0 if fresh else 1,
-                    considered_at,
-                    task.id,
-                )
-                eligible.append((rank, task))
-            eligible.sort(key=lambda pair: pair[0])
             for rank, task in eligible[: source.limit]:
                 key = (task.id, task.revision)
                 current = deduplicated.get(key)

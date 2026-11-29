@@ -85,6 +85,12 @@ class GmailSearchParams(BaseModel):
         default=False,
         description="Include matches from Spam and Trash.",
     )
+    page_token: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=4096,
+        description="Continuation token from the preceding result; keep the same search filters.",
+    )
 
 
 class GmailReadMessageParams(BaseModel):
@@ -92,6 +98,13 @@ class GmailReadMessageParams(BaseModel):
 
     account: GoogleAccountId
     message_id: str = Field(description="Message id from gmail_search or a thread read.")
+    body_offset: int = Field(default=0, ge=0, description="Zero-based body character offset.")
+    body_limit: int | None = Field(
+        default=None,
+        ge=1,
+        le=200_000,
+        description="Body characters to return; default is gmail.body_char_limit.",
+    )
 
 
 class GmailReadThreadParams(BaseModel):
@@ -116,6 +129,12 @@ class GmailListDraftsParams(BaseModel):
         ge=0,
         le=50,
         description="Maximum drafts (0 uses gmail.default_list_limit).",
+    )
+    page_token: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=4096,
+        description="Continuation token from the preceding draft list.",
     )
 
 
@@ -294,21 +313,20 @@ class GmailSearchTool(_GmailReadTool):
         }
         if args.label:
             request["labelIds"] = [(await self._client.resolve_label(args.account, args.label)).id]
-        hits, truncated = await self._client.call_paginated(
+        page = await self._client.call_paginated_result(
             args.account,
             "messages",
             params=request,
             items_key="messages",
             max_items=limit,
+            page_token=args.page_token,
         )
-        message_ids = [str(hit.get("id") or "") for hit in hits]
-        payloads, labels = await asyncio.gather(
-            _fetch_metadata(
-                self._client,
-                args.account,
-                [f"messages/{message_id}" for message_id in message_ids if message_id],
-            ),
-            self._client.label_map(args.account),
+        truncated = page.next_page_token is not None
+        message_ids = [str(hit.get("id") or "") for hit in page.items]
+        payloads, labels = await _metadata_and_labels(
+            self._client,
+            args.account,
+            [f"messages/{message_id}" for message_id in message_ids if message_id],
         )
         messages = [
             GmailMessage.from_api(
@@ -321,6 +339,7 @@ class GmailSearchTool(_GmailReadTool):
             account=args.account,
             messages=messages,
             truncated=truncated,
+            next_page_token=page.next_page_token,
         )
         return ToolResult(
             content=render_search_results(
@@ -328,7 +347,8 @@ class GmailSearchTool(_GmailReadTool):
                 messages,
                 labels,
                 truncated=truncated,
-            ),
+            )
+            + _page_continuation(page.next_page_token),
             data=data.model_dump(mode="json"),
         )
 
@@ -336,7 +356,7 @@ class GmailSearchTool(_GmailReadTool):
 class GmailReadMessageTool(_GmailReadTool):
     name: ClassVar[str] = "gmail_read_message"
     description: ClassVar[str] = (
-        "Read one complete Gmail message, including its plain-text body and "
+        "Read one Gmail message, including a recoverable plain-text body range and "
         "attachment metadata. Use a message id from gmail_search or a thread."
     )
     Params: ClassVar[type[BaseModel]] = GmailReadMessageParams
@@ -355,7 +375,8 @@ class GmailReadMessageTool(_GmailReadTool):
         )
         message = GmailMessage.from_api(
             payload,
-            body_char_limit=ctx.settings.gmail.body_char_limit,
+            body_char_limit=args.body_limit or ctx.settings.gmail.body_char_limit,
+            body_offset=args.body_offset,
         )
         return ToolResult(
             content=render_message(
@@ -437,21 +458,20 @@ class GmailListDraftsTool(_GmailReadTool):
     async def run(self, params: BaseModel, ctx: ToolContext) -> ToolResult:
         args = GmailListDraftsParams.model_validate(params)
         limit = args.max_results or ctx.settings.gmail.default_list_limit
-        items, truncated = await self._client.call_paginated(
+        page = await self._client.call_paginated_result(
             args.account,
             "drafts",
             params={"maxResults": limit},
             items_key="drafts",
             max_items=limit,
+            page_token=args.page_token,
         )
-        draft_ids = [str(item.get("id") or "") for item in items]
-        payloads, labels = await asyncio.gather(
-            _fetch_metadata(
-                self._client,
-                args.account,
-                [f"drafts/{draft_id}" for draft_id in draft_ids if draft_id],
-            ),
-            self._client.label_map(args.account),
+        truncated = page.next_page_token is not None
+        draft_ids = [str(item.get("id") or "") for item in page.items]
+        payloads, labels = await _metadata_and_labels(
+            self._client,
+            args.account,
+            [f"drafts/{draft_id}" for draft_id in draft_ids if draft_id],
         )
         drafts = [
             GmailDraftMeta.from_api(
@@ -467,6 +487,7 @@ class GmailListDraftsTool(_GmailReadTool):
                 labels,
                 truncated=truncated,
             )
+            + _page_continuation(page.next_page_token)
         )
 
 
@@ -1045,7 +1066,35 @@ async def _fetch_metadata(
                 params={"format": "metadata", "metadataHeaders": _METADATA_HEADERS},
             )
 
-    return list(await asyncio.gather(*(fetch(path) for path in paths)))
+    try:
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(fetch(path)) for path in paths]
+    except ExceptionGroup as exc:
+        # Preserve the integration's existing model-readable error, after every
+        # sibling (including semaphore waiters) has been cancelled and joined.
+        raise exc.exceptions[0] from None
+    return [task.result() for task in tasks]
+
+
+async def _metadata_and_labels(
+    client: GmailClient, account: str, paths: list[str]
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    try:
+        async with asyncio.TaskGroup() as group:
+            metadata = group.create_task(_fetch_metadata(client, account, paths))
+            labels = group.create_task(client.label_map(account))
+    except ExceptionGroup as exc:
+        raise exc.exceptions[0] from None
+    return metadata.result(), labels.result()
+
+
+def _page_continuation(token: str | None) -> str:
+    if token is None:
+        return ""
+    return (
+        "\n[More results remain. Repeat this tool with the same filters and "
+        f"page_token={json.dumps(token)}.]"
+    )
 
 
 async def _resolve_mutable_label_ids(

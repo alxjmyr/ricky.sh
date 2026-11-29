@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from collections.abc import Sequence
 from contextlib import suppress
@@ -83,78 +84,97 @@ async def park_for_review(
 
     if not review_artifacts:
         raise ValueError("parking a review requires at least one artifact")
-    tag = review_tag(dedupe_key)
-    query = TaskSearchQuery(tags_all=[tag], limit=1)
-    if isinstance(store, ScopedDurableTaskStore):
-        existing = await store.search(query, profiles=[profile] if profile is not None else ())
-    else:
-        existing = await store.search(query)
-    reused = bool(existing)
-    if reused:
-        task = existing[0]
-    else:
-        create_values = {
-            "title": title,
-            "objective": objective,
-            "closure_criteria": closure_criteria,
-            "execution_mode": "joint",
-            "authority": _AUTHORITY,
-            "executor_id": executor_id,
-            "session_id": session_id,
-            "priority": priority,
-            "due_at": due_at,
-            "tags": canonicalize_task_tags([tag, *(tags or [])]),
-        }
+
+    async def publish() -> ParkedReview:
+        tag = review_tag(dedupe_key)
+        query = TaskSearchQuery(tags_all=[tag], limit=1)
         if isinstance(store, ScopedDurableTaskStore):
-            create_values["profile"] = profile
-        task = await store.create_task(
-            **create_values,  # type: ignore[arg-type]
+            existing = await store.search(query, profiles=[profile or store.primary_profile])
+        else:
+            existing = await store.search(query)
+        reused = bool(existing)
+        if reused:
+            task = existing[0]
+        else:
+            create_values = {
+                "title": title,
+                "objective": objective,
+                "closure_criteria": closure_criteria,
+                "execution_mode": "joint",
+                "authority": _AUTHORITY,
+                "executor_id": executor_id,
+                "session_id": session_id,
+                "priority": priority,
+                "due_at": due_at,
+                "tags": canonicalize_task_tags([tag, *(tags or [])]),
+            }
+            if isinstance(store, ScopedDurableTaskStore):
+                create_values["profile"] = profile
+            task = await store.create_task(
+                **create_values,  # type: ignore[arg-type]
+            )
+        claimed = await store.claim(
+            task.id,
+            holder_session_id=session_id,
+            authority=_AUTHORITY,
+            executor_id=executor_id,
+            expected_revision=task.revision,
         )
-    claimed = await store.claim(
-        task.id,
-        holder_session_id=session_id,
-        authority=_AUTHORITY,
-        executor_id=executor_id,
-        expected_revision=task.revision,
-    )
-    try:
-        current = claimed
-        entries: list[TaskArtifactEntry] = []
-        for artifact in review_artifacts:
-            written = await artifacts.write(
+        try:
+            current = claimed
+            entries: list[TaskArtifactEntry] = []
+            for artifact in review_artifacts:
+                written = await artifacts.write(
+                    current.id,
+                    artifact.path,
+                    artifact.content,
+                    lease=_lease_of(current),
+                    expected_revision=current.revision,
+                    expected_sha256=await _current_digest(artifacts, current.id, artifact.path),
+                    authority=_AUTHORITY,
+                    executor_id=executor_id,
+                )
+                current = written.task
+                entries.append(written.entry)
+            waiting = await store.wait(
                 current.id,
-                artifact.path,
-                artifact.content,
                 lease=_lease_of(current),
                 expected_revision=current.revision,
-                expected_sha256=await _current_digest(artifacts, current.id, artifact.path),
+                waiting_on="user",
+                current_summary=current_summary,
+                next_action=next_action,
                 authority=_AUTHORITY,
                 executor_id=executor_id,
             )
-            current = written.task
-            entries.append(written.entry)
-        waiting = await store.wait(
-            current.id,
-            lease=_lease_of(current),
-            expected_revision=current.revision,
-            waiting_on="user",
-            current_summary=current_summary,
-            next_action=next_action,
-            authority=_AUTHORITY,
-            executor_id=executor_id,
-        )
-        released = await store.release(
-            waiting.id,
-            lease=_lease_of(waiting),
-            expected_revision=waiting.revision,
-            authority=_AUTHORITY,
-            executor_id=executor_id,
-            summary=_RELEASE_SUMMARY,
-        )
-    except BaseException:
-        await _unwind(store, task.id, session_id, executor_id, cancel=not reused)
-        raise
-    return ParkedReview(task=released, artifacts=entries, reused=reused)
+            released = await store.release(
+                waiting.id,
+                lease=_lease_of(waiting),
+                expected_revision=waiting.revision,
+                authority=_AUTHORITY,
+                executor_id=executor_id,
+                summary=_RELEASE_SUMMARY,
+            )
+        except BaseException:
+            await _unwind(store, task.id, session_id, executor_id, cancel=not reused)
+            raise
+        return ParkedReview(task=released, artifacts=entries, reused=reused)
+
+    ownership = (
+        store.review_ownership(dedupe_key.strip(), profile=profile)
+        if isinstance(store, ScopedDurableTaskStore)
+        else store.review_ownership(dedupe_key.strip())
+    )
+    async with ownership:
+        operation = asyncio.create_task(publish())
+        try:
+            return await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            while not operation.done():
+                with suppress(Exception, asyncio.CancelledError):
+                    await asyncio.shield(operation)
+            with suppress(Exception, asyncio.CancelledError):
+                operation.result()
+            raise
 
 
 async def _current_digest(

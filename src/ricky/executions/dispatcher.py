@@ -521,10 +521,17 @@ class ExecutionDispatcher:
         return await self.store.retry(request_id, scope=scope)
 
     async def worker_once(
-        self, *, scope: ProfileScope, worker_id: str | None = None
+        self,
+        *,
+        scope: ProfileScope,
+        worker_id: str | None = None,
+        claim_limit: int | None = None,
     ) -> list[ExecutionRequest]:
         """Recover stale leases, run one bounded claim batch, and return terminal records."""
 
+        limit = self.settings.executions.concurrency if claim_limit is None else claim_limit
+        if not 1 <= limit <= self.settings.executions.concurrency:
+            raise ValueError("claim limit must fit configured execution concurrency")
         await self.store.initialize()
         await self.store.recover_expired(scope=scope)
         await self.project_notifications(scope=scope)
@@ -532,11 +539,13 @@ class ExecutionDispatcher:
         claimed = await self.store.claim(
             worker_id=identity,
             scope=scope,
-            limit=self.settings.executions.concurrency,
+            limit=limit,
         )
         if not claimed:
             return []
-        return list(await asyncio.gather(*(self._dispatch_one(request) for request in claimed)))
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(self._dispatch_one(request)) for request in claimed]
+        return [task.result() for task in tasks]
 
     async def project_notifications(self, *, scope: ProfileScope) -> int:
         """Idempotently fill crash gaps without one route starving queue work."""

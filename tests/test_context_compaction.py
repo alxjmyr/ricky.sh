@@ -1376,3 +1376,31 @@ async def test_reused_call_ids_keep_outcomes_bound_to_their_occurrence(tmp_path:
     assert checkpoint.observed.files_modified == ["success.txt"]
     assert checkpoint.observed.tool_errors == ["write_file:reused"]
     assert checkpoint.observed.tool_names == ["write_file"]
+
+
+async def test_truncated_summary_preserves_prior_projection_and_accounts_usage(
+    tmp_path: Path,
+) -> None:
+    settings = _settings()
+    session = _long_history(settings)
+    provider = ScriptedProvider(
+        [
+            _summary_done(),
+            _summary_done("The essential unfinished fact is").model_copy(
+                update={"stop_reason": "length"}
+            ),
+        ]
+    )
+    loop = _loop(provider, settings, tmp_path)
+    initial = await _compact(loop, session)
+    assert initial[-1].kind == "context_compaction_finished"
+    session.history.extend(_turn("additional work", "z" * 3000))
+    previous = session.active_checkpoint_id
+    checkpoints = list(session.checkpoints)
+    events = await _compact(loop, session)
+    assert isinstance(events[-1], ContextCompactionFailedEvent)
+    assert events[-1].error_type == "IncompleteResponseError"
+    assert events[-1].usage.total_tokens == 48
+    assert session.active_checkpoint_id == previous
+    assert session.checkpoints == checkpoints
+    assert len(provider.requests) == 2

@@ -115,3 +115,6 @@ For a handoff, ask Ricky to record progress and the next action, then mark the t
 waiting on the user, agent, an external response, or a time. A blocked task should name
 the blocker. `park_for_review` saves a review task with supporting artifacts and releases
 its lease so another session can pick it up.
+Concurrent parking requests with the same subject key share one open task within
+the selected profile. The same key in another profile is independent. Cancelling
+an in-progress publication waits for its local writes and lease release to settle.

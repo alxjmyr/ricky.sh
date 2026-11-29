@@ -51,6 +51,7 @@ class MemoryStore:
         self._profile_dirs = profile_dirs
         self._notes: dict[tuple[ProfileName, str], MemoryNote] = {}
         self._errors: list[MemoryLoadError] = []
+        self._fingerprints: dict[ProfileName, tuple[tuple[object, ...], ...]] = {}
 
     @classmethod
     def create(cls, settings: RickySettings, *, scope: ProfileScope) -> MemoryStore:
@@ -108,17 +109,24 @@ class MemoryStore:
         return self._profile_dirs[accessible]
 
     def catalog(self) -> list[MemoryCatalogEntry]:
+        self._refresh_changed(self._profiles)
+        return self._catalog()
+
+    def _catalog(self) -> list[MemoryCatalogEntry]:
         entries = [MemoryCatalogEntry.from_note(note) for note in self._notes.values()]
         return sorted(entries, key=lambda item: (item.type, item.slug, item.profile))
 
     def errors(self) -> list[MemoryLoadError]:
+        self._refresh_changed(self._profiles)
         return list(self._errors)
 
     def get(self, *, profile: str, slug: str) -> MemoryNote | None:
         accessible = self.require_profile(profile)
+        self._refresh_changed((accessible,))
         return self._notes.get((accessible, slug))
 
     def matches_for_slug(self, slug: str) -> list[MemoryNote]:
+        self._refresh_changed(self._profiles)
         return sorted(
             (note for note in self._notes.values() if note.slug == slug),
             key=lambda note: note.profile,
@@ -172,6 +180,7 @@ class MemoryStore:
             if profiles is None
             else {self.require_profile(profile) for profile in profiles}
         )
+        self._refresh_changed(tuple(selected_profiles))
 
         slug_filter = set(slugs) if slugs is not None else None
         tag_filter = {tag.casefold() for tag in tags or []}
@@ -276,14 +285,51 @@ class MemoryStore:
             lines.append(_catalog_line(entry))
         return lines
 
+    def _fingerprint(self, profile: ProfileName) -> tuple[tuple[object, ...], ...]:
+        """Observe note identities without rereading unchanged note bodies."""
+
+        entries: list[tuple[object, ...]] = []
+        for path in sorted(self._profile_dirs[profile].glob("*.md")):
+            if path.name == _INDEX_FILENAME:
+                continue
+            try:
+                metadata = path.stat()
+            except OSError:
+                entries.append((path.name, None))
+            else:
+                entries.append(
+                    (
+                        path.name,
+                        metadata.st_dev,
+                        metadata.st_ino,
+                        metadata.st_size,
+                        metadata.st_mtime_ns,
+                        metadata.st_ctime_ns,
+                    )
+                )
+        return tuple(entries)
+
+    def _refresh_changed(self, profiles: Sequence[ProfileName]) -> None:
+        for profile in profiles:
+            if self._fingerprint(profile) == self._fingerprints.get(profile):
+                continue
+            with self._locked_profiles((profile,)):
+                self._refresh_profile(profile)
+
     def _refresh_profile(self, profile: ProfileName) -> None:
+        # Capture before loading: an uncoordinated editor racing the scan must
+        # cause a subsequent refresh rather than bless stale bodies as current.
+        self._fingerprints[profile] = self._fingerprint(profile)
         profile_dir = self._profile_dirs[profile]
         profile_root = profile_dir.resolve()
         self._notes = {
             identity: note for identity, note in self._notes.items() if identity[0] != profile
         }
         self._errors = [
-            error for error in self._errors if Path(error.source_path).parent != profile_dir
+            error
+            for error in self._errors
+            if Path(error.source_path).parent != profile_dir
+            or Path(error.source_path).name == _INDEX_FILENAME
         ]
         for path in sorted(profile_dir.glob("*.md")):
             if path.name == _INDEX_FILENAME:
@@ -310,7 +356,7 @@ class MemoryStore:
         return path
 
     def _write_index(self, profile: ProfileName) -> None:
-        entries = [entry for entry in self.catalog() if entry.profile == profile]
+        entries = [entry for entry in self._catalog() if entry.profile == profile]
         lines = [
             "# Memory Index",
             "",
@@ -331,6 +377,10 @@ class MemoryStore:
             self._write_index(profile)
         except OSError as exc:
             self._record_error(path, exc)
+        else:
+            self._errors = [error for error in self._errors if error.source_path != str(path)]
+        # Only a note scan may certify its cached bodies. An external editor
+        # can change a note during index publication without taking our lock.
 
     def _record_error(self, path: Path, exc: OSError | ValueError) -> None:
         self._errors = [error for error in self._errors if error.source_path != str(path)]

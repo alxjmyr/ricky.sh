@@ -2123,3 +2123,52 @@ async def test_live_and_dry_run_context_lanes_are_isolated(tmp_path: Path) -> No
     live_context = _visible_text(live_provider.requests[0])
     assert "Live-only conclusion" in live_context
     assert "Dry-only conclusion" not in live_context
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+async def test_task_pool_scans_past_cooldown_pages_and_ranks_due_work(
+    tmp_path: Path, scoped: bool
+) -> None:
+    from ricky.durable_tasks.scoped import ScopedDurableTaskStore
+
+    settings = _settings(tmp_path)
+    settings = settings.model_copy(
+        update={"durable_tasks": settings.durable_tasks.model_copy(update={"search_limit": 2})}
+    )
+    tasks = await DurableTaskStore.create(settings, profile="personal")
+    ledger = JobRunStore(settings)
+    await ledger.initialize()
+    created = []
+    now = datetime.now(UTC)
+    for index in range(6):
+        task = await tasks.create_task(
+            title=f"Candidate {index}",
+            objective="Complete work",
+            closure_criteria="Done",
+            execution_mode="agent",
+            authority="agent_autonomy",
+            executor_id="test",
+            priority=100 - index,
+            due_at=now - timedelta(hours=1) if index == 5 else None,
+        )
+        created.append(task)
+        if index < 2:
+            await ledger.record_consideration(
+                job_name="delegate",
+                task_id=task.id,
+                revision=task.revision,
+                disposition="not_actionable",
+                considered_at=now,
+                scope=SCOPE,
+            )
+    source = await ScopedDurableTaskStore.create(settings, scope=SCOPE) if scoped else tasks
+    batch = await DurableTaskPoolAdapter().collect(
+        [TaskSourceSpec(name="all", limit=2)],
+        task_store=source,
+        job_store=ledger,
+        job_name="delegate",
+        profile_scope=SCOPE,
+        total_limit=2,
+        now=now,
+    )
+    assert [item.id for item in batch.candidates] == [created[5].id, created[2].id]

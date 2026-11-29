@@ -101,6 +101,25 @@ async def test_duplicate_update_does_not_duplicate_inbox_work(tmp_path: Path) ->
     assert (await store.cursor("telegram", "personal")).value == "10"  # type: ignore[union-attr]
 
 
+async def test_distinct_pending_selection_scans_past_one_conversation_backlog(
+    tmp_path: Path,
+) -> None:
+    clock = MutableClock()
+    store = MessagingStore(_settings(tmp_path), clock=clock)
+    await store.initialize()
+    batch = _batch(clock, "1", "2", "3", "4", "5")
+    batch.updates[-1].message.destination_id = "other"
+    await store.ingest(batch)
+    selected = await store.list_pending_oldest(limit=2, distinct_conversations=True)
+    assert [message.update_id for message in selected] == ["1", "5"]
+    selected = await store.list_pending_oldest(
+        limit=1,
+        distinct_conversations=True,
+        exclude_conversations=(("telegram", "personal", "200", None),),
+    )
+    assert [message.update_id for message in selected] == ["5"]
+
+
 async def test_pending_selector_returns_global_oldest_before_newer_backlog(
     tmp_path: Path,
 ) -> None:

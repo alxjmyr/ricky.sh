@@ -13,7 +13,7 @@ import pytest
 from ricky.config import MemorySettings, RickySettings
 from ricky.memory import MemoryStore, memory_note_counts
 from ricky.memory import store as memory_store
-from ricky.memory.types import MemoryNoteInput, NoteType
+from ricky.memory.types import MemoryNote, MemoryNoteInput, NoteType
 from ricky.profiles import ProfileName, ProfileScope
 
 
@@ -127,6 +127,47 @@ def test_update_preserves_created_at_and_fully_replaces_body(tmp_path: Path) -> 
     note_text = (store.root_for("personal") / "preferences.md").read_text(encoding="utf-8")
     assert "Old fact" not in note_text
     assert 'profile = "personal"' in note_text
+
+
+def test_resident_reads_observe_peer_changes_without_reparsing_unchanged_notes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _settings(tmp_path)
+    resident = MemoryStore.create(settings, scope=_scope())
+    peer = MemoryStore.create(settings, scope=_scope())
+    peer.write(_input(slug="fresh", profile="personal", body="first fact"))
+    assert [note.body for note in resident.search(query="first")] == ["first fact"]
+
+    original_parse = memory_store.parse_note
+    parsed = 0
+
+    def counted_parse(text: str, *, profile: ProfileName) -> MemoryNote:
+        nonlocal parsed
+        parsed += 1
+        return original_parse(text, profile=profile)
+
+    monkeypatch.setattr(memory_store, "parse_note", counted_parse)
+    assert resident.catalog()[0].slug == "fresh"
+    assert resident.get(profile="personal", slug="fresh") is not None
+    assert resident.matches_for_slug("fresh")
+    assert parsed == 0
+
+    peer.write(_input(slug="fresh", profile="personal", body="replacement fact"))
+    changed = resident.get(profile="personal", slug="fresh")
+    assert changed is not None and changed.body == "replacement fact"
+    assert parsed > 0
+    peer.delete("fresh", profile="personal")
+    assert resident.matches_for_slug("fresh") == []
+    assert resident.render_index() is None
+    assert not (tmp_path / "project-data").exists()
+
+
+def test_resident_reads_observe_manual_note_edits(tmp_path: Path) -> None:
+    store = MemoryStore.create(_settings(tmp_path), scope=_scope())
+    store.write(_input(slug="edited", profile="personal", body="before"))
+    path = store.root_for("personal") / "edited.md"
+    path.write_text(path.read_text().replace("before", "after!"))
+    assert [note.body for note in store.search(query="after!")] == ["after!"]
 
 
 def test_profile_qualified_identity_and_ambiguous_delete(tmp_path: Path) -> None:
@@ -444,3 +485,43 @@ def test_read_only_counts_do_not_create_roots_and_store_avoids_project_data(
     assert memory_note_counts(settings, scope=_scope()) == {"shared": 0, "personal": 1}
     assert (user_root / "profiles" / "personal" / "memory" / "owned.md").is_file()
     assert not project_root.exists()
+
+
+def test_edit_during_index_publication_does_not_bless_stale_note_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = MemoryStore.create(_settings(tmp_path), scope=_scope())
+    store.write(_input(slug="edited", profile="personal", body="before"))
+    assert store.get(profile="personal", slug="edited") is not None
+    original_index = store._write_index
+    path = store.root_for("personal") / "edited.md"
+
+    def publish_with_external_edit(profile: ProfileName) -> None:
+        original_index(profile)
+        if profile == "personal":
+            path.write_text(path.read_text().replace("before", "after!"))
+
+    monkeypatch.setattr(store, "_write_index", publish_with_external_edit)
+    store.write(_input(slug="trigger", profile="personal", body="another note"))
+    observed = store.get(profile="personal", slug="edited")
+    assert observed is not None and observed.body == "after!"
+
+
+def test_note_refresh_preserves_index_error_until_successful_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = MemoryStore.create(_settings(tmp_path), scope=_scope())
+    original = store._write_index
+
+    def unavailable(profile: ProfileName) -> None:
+        raise OSError("index unavailable")
+
+    monkeypatch.setattr(store, "_write_index", unavailable)
+    store.write(_input(slug="committed", profile="personal", body="primary evidence"))
+    assert store.get(profile="personal", slug="committed") is not None
+    assert any(error.message == "index unavailable" for error in store.errors())
+
+    monkeypatch.setattr(store, "_write_index", original)
+    store.write(_input(slug="recovered", profile="personal", body="another note"))
+    assert store.errors() == []

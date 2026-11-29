@@ -19,6 +19,7 @@ from ricky.agent.context_types import (
     ContextBudget,
     ContextReport,
     ContextSection,
+    SessionModelContext,
 )
 from ricky.agent.events import ContextAssembledEvent
 from ricky.agent.prompts import SYSTEM_PROMPT_V1
@@ -70,6 +71,56 @@ class ContextAssembly:
     request: CompletionRequest
     report: ContextReport
     event: ContextAssembledEvent
+
+
+@dataclass(frozen=True)
+class RequestBudget:
+    """Full canonical request size and its model-capacity allowance."""
+
+    serialized_chars: int
+    estimated_input_tokens: int
+    budget: ContextBudget
+
+
+def measure_request_budget(
+    request: CompletionRequest,
+    *,
+    settings: ContextSettings,
+    model_context: SessionModelContext,
+) -> RequestBudget:
+    """Account for messages, tools, envelope, media, and reserved completion."""
+    chars = len(serialize_canonical_request(request))
+    image_count = sum(
+        isinstance(part, ImagePart) for message in request.messages for part in message.content
+    )
+    tokens = _estimate_tokens(chars, settings.chars_per_token) + (
+        image_count * model_context.image_token_estimate
+    )
+    return RequestBudget(
+        serialized_chars=chars,
+        estimated_input_tokens=tokens,
+        budget=_context_budget(
+            model_context,
+            settings,
+            estimated_input_tokens=tokens,
+            requested_output_tokens=request.max_tokens,
+        ),
+    )
+
+
+def validate_request_budget(measurement: RequestBudget, *, char_limit: int) -> None:
+    """Reject an oversized complete request before provider dispatch."""
+    if measurement.serialized_chars > char_limit:
+        raise ValueError(
+            f"context character limit exceeded: {measurement.serialized_chars} > {char_limit}. "
+            "Compact or clear context, or reduce the input."
+        )
+    hard_input = measurement.budget.hard_input_tokens
+    if hard_input is not None and measurement.estimated_input_tokens > hard_input:
+        raise ValueError(
+            "Context exceeds the model's available input budget. "
+            "Compact or clear context, reduce the input, or choose a larger model."
+        )
 
 
 @dataclass(frozen=True)
@@ -705,7 +756,10 @@ def _account_request(
     enforce_image_limits: bool = True,
 ) -> ContextReport:
     settings = ContextSettings.model_validate(session.settings_snapshot.get("context", {}))
-    serialized_chars = len(serialize_canonical_request(request))
+    measurement = measure_request_budget(
+        request, settings=settings, model_context=session.model_context
+    )
+    serialized_chars = measurement.serialized_chars
     image_parts = [
         part
         for message in request.messages
@@ -770,15 +824,8 @@ def _account_request(
         )
         for name in ordered_names
     ]
-    estimated_input_tokens = (
-        _estimate_tokens(serialized_chars, settings.chars_per_token) + estimated_image_tokens
-    )
-    budget = _context_budget(
-        session,
-        settings,
-        estimated_input_tokens=estimated_input_tokens,
-        requested_output_tokens=request.max_tokens,
-    )
+    estimated_input_tokens = measurement.estimated_input_tokens
+    budget = measurement.budget
     artifact_refs = [
         part.artifact
         for message in request.messages
@@ -830,7 +877,7 @@ def _account_request(
 
 
 def _context_budget(
-    session: AgentSession,
+    model_context: SessionModelContext,
     settings: ContextSettings,
     *,
     estimated_input_tokens: int,
@@ -838,15 +885,15 @@ def _context_budget(
 ) -> ContextBudget:
     if requested_output_tokens is not None:
         output_reserve = max(0, requested_output_tokens)
-    elif session.model_context.max_output_tokens is not None:
+    elif model_context.max_output_tokens is not None:
         output_reserve = min(
-            session.model_context.max_output_tokens,
+            model_context.max_output_tokens,
             settings.response_reserve_tokens,
         )
     else:
         output_reserve = settings.response_reserve_tokens
 
-    context_window = session.model_context.context_window_tokens
+    context_window = model_context.context_window_tokens
     if context_window is None:
         hard_input = None
         remaining = None
@@ -862,7 +909,7 @@ def _context_budget(
         safety_margin_tokens=settings.safety_margin_tokens,
         hard_input_tokens=hard_input,
         remaining_tokens=remaining,
-        capacity_source=session.model_context.source,
+        capacity_source=model_context.source,
     )
 
 

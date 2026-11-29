@@ -87,9 +87,8 @@ does not itself expand authority.
 
 Classify the change by what it moves:
 
-- **Profile ownership or scope** — moving a bundle between profile roots, or
-  running a project bundle with a different primary profile, changes its
-  qualified resource identity and data-access boundary. Changing additional
+- **Profile ownership or scope** — moving a bundle between profile roots
+  changes its qualified resource identity and data-access boundary. Changing additional
   accessible profiles changes what the run can discover and which provider
   policies apply. Treat either as an explicit authority and continuity change,
   not a routine file move. Prefer a new qualified job identity, preserve the
@@ -162,7 +161,7 @@ Keep these invariants:
   omits the table, treat it as lineage `1`, revision `1`, and add the table when
   making a context-affecting change.
 - Do not add a `profile` key to `job.toml`. Ownership comes from the profile
-  bundle path, or from the primary profile when the bundle is project-authored.
+  bundle path. A project working directory grants no resource ownership.
 - Keep exactly one of `goal` and `INSTRUCTIONS.md`. When you move a long goal
   into `INSTRUCTIONS.md`, remove the `goal` key in the same change.
 - Add no unknown key. The spec is strict.

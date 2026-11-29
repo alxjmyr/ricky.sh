@@ -45,6 +45,12 @@ class _Params(BaseModel):
 
 class GcalListCalendarsParams(_Params):
     account: GoogleAccountId
+    page_token: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=4096,
+        description="Continuation token from the preceding calendar list.",
+    )
 
 
 class GcalListEventsParams(_Params):
@@ -71,6 +77,18 @@ class GcalListEventsParams(_Params):
         le=50,
         description="Maximum events (0 uses gcal.default_list_limit).",
     )
+    page_token: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=4096,
+        description="Continuation token; retain the exact time_min/time_max and other filters.",
+    )
+
+    @model_validator(mode="after")
+    def _continuation_window(self) -> Self:
+        if self.page_token is not None and (self.time_min is None or self.time_max is None):
+            raise ValueError("continuation requires the preceding result's time_min and time_max")
+        return self
 
 
 class GcalGetEventParams(_Params):
@@ -262,14 +280,23 @@ class GcalListCalendarsTool(_GcalReadTool):
     async def run(self, params: BaseModel, ctx: ToolContext) -> ToolResult:
         del ctx
         args = GcalListCalendarsParams.model_validate(params)
-        items, truncated = await self._client.call_paginated(
+        page = await self._client.call_paginated_result(
             args.account,
             "users/me/calendarList",
             params={"showDeleted": False, "showHidden": False},
             items_key="items",
+            page_token=args.page_token,
         )
-        calendars = [GcalCalendar.from_api(item) for item in items]
-        return ToolResult(content=render_calendars(args.account, calendars, truncated=truncated))
+        calendars = [GcalCalendar.from_api(item) for item in page.items]
+        content = render_calendars(
+            args.account, calendars, truncated=page.next_page_token is not None
+        )
+        if page.next_page_token is not None:
+            content += (
+                "\n[Continue gcal_list_calendars for the same account with "
+                f"page_token={json.dumps(page.next_page_token)}.]"
+            )
+        return ToolResult(content=content)
 
 
 class GcalListEventsTool(_GcalReadTool):
@@ -311,12 +338,13 @@ class GcalListEventsTool(_GcalReadTool):
         }
         if args.query:
             request["q"] = args.query
-        items, truncated = await self._client.call_paginated(
+        page = await self._client.call_paginated_result(
             args.account,
             f"calendars/{_id(args.calendar_id)}/events",
             params=request,
             items_key="items",
             max_items=limit,
+            page_token=args.page_token,
         )
         events = [
             GcalEvent.from_api(
@@ -324,15 +352,24 @@ class GcalListEventsTool(_GcalReadTool):
                 calendar_id=args.calendar_id,
                 description_char_limit=ctx.settings.gcal.description_char_limit,
             )
-            for item in items
+            for item in page.items
         ]
+        continuation = ""
+        if page.next_page_token is not None:
+            continuation = (
+                "\n[Continue gcal_list_events with the same account, calendar and query, "
+                f"time_min={json.dumps(lower.isoformat())}, "
+                f"time_max={json.dumps(upper.isoformat())}, "
+                f"page_token={json.dumps(page.next_page_token)}.]"
+            )
         return ToolResult(
             content=render_events(
                 args.account,
                 events,
                 account_timezone=timezone,
-                truncated=truncated,
+                truncated=page.next_page_token is not None,
             )
+            + continuation
         )
 
 

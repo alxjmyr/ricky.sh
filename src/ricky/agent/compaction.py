@@ -40,6 +40,7 @@ from ricky.llm import (
     ToolResultPart,
     Usage,
 )
+from ricky.llm.provider import require_complete_response
 
 
 class CompactionRefusedError(ValueError):
@@ -251,6 +252,7 @@ class ContextCompactor:
                         prompt_tokens=usage.prompt_tokens + done.usage.prompt_tokens,
                         completion_tokens=usage.completion_tokens + done.usage.completion_tokens,
                     )
+                    require_complete_response(done)
                     if any(isinstance(part, ToolCallPart) for part in done.message.content):
                         raise ValueError("compaction response unexpectedly contained a tool call")
                     summary = "\n".join(

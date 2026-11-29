@@ -100,6 +100,23 @@ def _render_message(
         ),
     ]
     shown_body = message.body_text if body is None else body
+    if body is None or body == message.body_text:
+        if message.body_offset or message.body_next_offset is not None:
+            lines.append(
+                f"  [body range {message.body_offset}:"
+                f"{message.body_offset + len(message.body_text)} "
+                f"of {message.body_total_chars} chars]"
+            )
+        if message.body_next_offset is not None:
+            lines.append(
+                "  [body truncated; continue with gmail_read_message "
+                f"account={account!r}, message_id={message.id!r}, "
+                f"body_offset={message.body_next_offset}]"
+            )
+            lines.append(
+                "  [If this tool result is itself truncated, read its artifact or repeat "
+                "the same body_offset with a smaller body_limit before advancing.]"
+            )
     if shown_body:
         lines.extend(f"  {line}" if line else "  " for line in shown_body.splitlines())
     for attachment in message.attachments:

@@ -2459,33 +2459,53 @@ class _PlaywrightPage:
 
     async def _snapshot_targets(self, content: str) -> tuple[BackendTargetDescriptor, ...]:
         targets: list[BackendTargetDescriptor] = []
-        for parsed in _parse_aria_targets(content):
-            ref = parsed.ref
-            resolved = await self._resolve_target(ref, allow_ambiguous=True)
-            if resolved is None:
-                targets.append(
-                    BackendTargetDescriptor(
-                        ref=ref,
-                        role=parsed.role,
-                        name=parsed.name,
-                        option_labels=parsed.option_labels,
-                    )
-                )
-                continue
-            frame, locator = resolved
-            targets.append(
-                await self._describe_target(
-                    locator,
-                    frame=frame,
-                    ref=ref,
-                    role=parsed.role,
-                    name=parsed.name,
-                    fallback_option_labels=parsed.option_labels,
-                )
-            )
+        pending = iter(_parse_aria_targets(content))
+        # Independent read-only descriptors share the snapshot owner's deadline.
+        # Keep both task count and protocol concurrency bounded, retaining ARIA order.
+        while batch := list(islice(pending, 8)):
+            tasks = [asyncio.create_task(self._snapshot_target(parsed)) for parsed in batch]
+            inspected = asyncio.gather(*tasks)
+            try:
+                targets.extend(await asyncio.shield(inspected))
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                joined = asyncio.gather(*tasks, return_exceptions=True)
+                cancelled = False
+                while not joined.done():
+                    try:
+                        await asyncio.shield(joined)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                joined.result()
+                # A cancelled owner may not have observed the aggregate's error.
+                with suppress(BaseException):
+                    inspected.exception()
+                if cancelled:
+                    raise asyncio.CancelledError
         result = tuple(targets)
         self._semantic_targets = result
         return result
+
+    async def _snapshot_target(self, parsed: _ParsedAriaTarget) -> BackendTargetDescriptor:
+        resolved = await self._resolve_target(parsed.ref, allow_ambiguous=True)
+        if resolved is None:
+            return BackendTargetDescriptor(
+                ref=parsed.ref,
+                role=parsed.role,
+                name=parsed.name,
+                option_labels=parsed.option_labels,
+            )
+        frame, locator = resolved
+        return await self._describe_target(
+            locator,
+            frame=frame,
+            ref=parsed.ref,
+            role=parsed.role,
+            name=parsed.name,
+            fallback_option_labels=parsed.option_labels,
+        )
 
     async def _resolve_target(
         self,

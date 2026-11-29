@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import heapq
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 
@@ -69,6 +72,14 @@ class ScopedDurableTaskStore:
         self._owners[task.id] = task.profile
         return task
 
+    @asynccontextmanager
+    async def review_ownership(
+        self, key: str, *, profile: str | None = None
+    ) -> AsyncIterator[None]:
+        store = self._stores[self._select_profile(profile)]
+        async with store.review_ownership(key):
+            yield
+
     async def search(
         self,
         query: TaskSearchQuery | None = None,
@@ -90,11 +101,33 @@ class ScopedDurableTaskStore:
         pages = await asyncio.gather(
             *(self._stores[profile].search(local_query) for profile in selected)
         )
-        tasks = [task for page in pages for task in page]
-        for task in tasks:
-            self._owners[task.id] = task.profile
-        tasks.sort(key=_task_sort_key)
-        return tasks[query.offset : query.offset + query.limit]
+        # Merge bounded pages instead of truncating each profile to its first
+        # page. Offsets beyond search_limit must still reach later tasks.
+        offsets = [0] * len(selected)
+        positions = [0] * len(selected)
+        heads = [(_task_sort_key(page[0]), index) for index, page in enumerate(pages) if page]
+        heapq.heapify(heads)
+        tasks: list[DurableTask] = []
+        visited = 0
+        while heads and len(tasks) < query.limit:
+            _, index = heapq.heappop(heads)
+            task = pages[index][positions[index]]
+            if visited >= query.offset:
+                tasks.append(task)
+                self._owners[task.id] = task.profile
+            visited += 1
+            positions[index] += 1
+            if positions[index] == len(pages[index]):
+                if len(pages[index]) < per_store_limit or len(tasks) == query.limit:
+                    continue
+                offsets[index] += len(pages[index])
+                pages[index] = await self._stores[selected[index]].search(
+                    query.model_copy(update={"offset": offsets[index], "limit": per_store_limit})
+                )
+                positions[index] = 0
+            if pages[index] and positions[index] < len(pages[index]):
+                heapq.heappush(heads, (_task_sort_key(pages[index][positions[index]]), index))
+        return tasks
 
     async def owner_profile(self, task_id: str) -> ProfileName:
         store = await self._store_for_task(task_id)

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
+import hashlib
 import json
 import os
 import sqlite3
 import threading
-from collections.abc import Callable
-from contextlib import closing, suppress
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager, closing, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
@@ -133,6 +135,29 @@ class DurableTaskStore:
             due_at,
             canonicalize_task_tags(tags or []),
         )
+
+    @asynccontextmanager
+    async def review_ownership(self, key: str) -> AsyncIterator[None]:
+        """Serialize publication of one review subject across processes.
+
+        Polling a nonblocking lock keeps cancellation owned by this coroutine;
+        no background thread can acquire the lock after its caller has exited.
+        """
+
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        root = self.root / "review-locks"
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        descriptor = os.open(root / f"{digest}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    await asyncio.sleep(0.01)
+            yield
+        finally:
+            os.close(descriptor)
 
     async def update_tags(
         self,

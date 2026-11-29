@@ -147,6 +147,7 @@ the entries you need into the owning profile, and enter credentials locally. Com
 | Section | Controls |
 |---|---|
 | `[context]` | Context estimation, output reserve, large tool results, and automatic/manual compaction |
+| `[file_tools]` | Installation-owned time, scan, and output limits for host file readers |
 | `[memory]` | Profile memory enablement and note limits |
 | `[durable_tasks]` | Task storage, leases, and artifact limits |
 | `[workflow]` | Workflow enablement, parallelism, retries, and data limits |
@@ -164,6 +165,12 @@ the entries you need into the owning profile, and enter credentials locally. Com
 Follow the relevant feature guide before you change an advanced section. Ricky validates
 supported settings at startup. Some installation sections ignore unknown keys, so check
 `ricky config` after editing; successful startup does not prove that a misspelled key took effect.
+
+File tools report incomplete results when their scan or output ceiling is reached.
+Narrow the path or query to retrieve the remaining evidence. The installation scalar
+`shell_output_byte_limit` bounds retained output, split equally between stdout and
+stderr. Each stream retains its beginning and end. Shell commands continue draining
+output and report omitted bytes. It does not authorize retrying a command.
 
 `sessions.turn_wall_seconds` must be no greater than 3570 seconds so the gateway can retain 30
 seconds of inbox-claim headroom. `gateway.service.unit_dir` defaults to the XDG systemd user-unit

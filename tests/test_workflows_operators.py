@@ -54,3 +54,23 @@ def test_operator_missing_path_and_wrong_shape_fail_closed() -> None:
         registry.run("filter", {"items": [{"x": 1}], "path": "other", "equals": 1})
     with pytest.raises(ValueError, match="not an object"):
         registry.run("project", {"value": [1], "fields": ["id"]})
+
+
+def test_unique_preserves_source_order_and_lookup_rejects_ambiguous_joins() -> None:
+    registry = default_operator_registry()
+    items = [
+        {"id": "m1", "thread": "t1"},
+        {"id": "m2", "thread": "t2"},
+        {"id": "m3", "thread": "t1"},
+    ]
+    unique = ValueResult.model_validate(registry.run("unique", {"items": items, "path": "thread"}))
+    assert unique.value == items[:2]
+    found = registry.run("lookup", {"items": unique.value, "path": "thread", "equals": "t1"})
+    assert ValueResult.model_validate(found).value == items[0]
+    for key in ("t1", "missing"):
+        with pytest.raises(ValueError, match="exactly one"):
+            registry.run("lookup", {"items": items, "path": "thread", "equals": key})
+    with pytest.raises(ValueError, match="missing"):
+        registry.run("unique", {"items": items, "path": "unknown"})
+    typed = registry.run("unique", {"items": [True, 1, "1"], "path": ""})
+    assert ValueResult.model_validate(typed).value == [True, 1, "1"]

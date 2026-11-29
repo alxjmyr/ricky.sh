@@ -98,6 +98,11 @@ return one JSON value matching a Ricky-owned result schema. Private task
 transcripts are not persisted. Validated outputs, bounded errors, and usage are
 checkpointed; context metrics are emitted as typed debug events.
 
+Every private request is measured with complete messages and tool schemas against
+configured character and known model token ceilings, including output reserve.
+Over-budget requests fail before provider dispatch. Token-exhausted responses are
+incomplete even if their partial text parses as JSON; they are not silently retried.
+
 Ordinary chat's on-demand schema loading does not narrow workflow compilation
 or execution. An `agent` step advertises its complete compiled read-only tool
 list from its first model request; it does not use `load_tools`. A `tool` step
@@ -108,6 +113,9 @@ Tool steps consume `ToolResult.data` through the tool's declared result model;
 display text is not a data interface. Set `expose_output = false` when later
 steps do not need the returned data. Deterministic transformations belong in
 registered data operators rather than model prose or arbitrary bundle code.
+`unique(items, path)` retains the first item for each exact JSON key, in source
+order. `lookup(items, path, equals)` requires exactly one matching item and fails
+on absent or ambiguous matches, so deterministic joins cannot silently lose data.
 
 ## Scheduling, effects, and recovery
 
@@ -139,12 +147,17 @@ permission prompts or dispatch. It may still invoke models and real read-only
 tools. Approval steps fail closed unless supplied by explicit fixtures.
 
 Run checkpoints are atomic JSON-safe records below
-`<user_data_dir>/<workflow.run_dir>`, regardless of whether the bundle is
-project- or profile-authored. They retain source provenance, provider/model,
+`<user_data_dir>/<workflow.run_dir>`, regardless of the bundle's owner.
+They retain source provenance, provider/model,
 the complete issued `ProfileScope`, graph fingerprint, step and item records,
 effect journal, usage, and bounded errors. Store APIs enforce profile scope.
 Resume requires the exact profile scope and compiled fingerprint; changed graphs
 do not resume in place.
+
+Checkpointed execution holds a separate run-lifetime lock before validating a saved
+snapshot and mutating it. Resume, reconciliation, and abandonment share that owner
+boundary. Atomic checkpoint replacement alone does not authorize a second runner;
+stale snapshots and concurrent owners are rejected before effect dispatch.
 
 ## Jobs and unattended execution
 
@@ -161,8 +174,7 @@ job's execution revision and context-lineage checks; job and workflow records
 remain linked rather than copied into one lifecycle.
 
 An installation upgrade may deterministically migrate a profile-owned job's
-representation only when the user requests job updates. Project-owned jobs are
-validated against the target runtime but are never rewritten. Upgrade uses the
+representation only when the user requests job updates. Upgrade uses the
 ordinary schedule refresh and approval comparison: representation-only and
 equal-or-narrower authority changes may preserve and resync an existing
 schedule, while any material authority expansion requires the ordinary

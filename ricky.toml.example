@@ -21,6 +21,17 @@ max_turn_iterations = 50
 context_char_limit = 1000000
 request_timeout_seconds = 120.0
 shell_timeout_seconds = 120.0
+# Installation-owned combined stdout/stderr retention ceiling. Commands keep
+# draining after this ceiling, with bounded previews and explicit omission.
+shell_output_byte_limit = 1048576
+
+# Installation-owned limits for isolated file reads and repository searches.
+# Scan/result limits produce explicit incomplete-result notices.
+[file_tools]
+timeout_seconds = 10.0
+scan_entry_limit = 100000
+scan_byte_limit = 67108864
+result_char_limit = 262144
 
 # `ricky init` generates `default = "shared"` and `enabled = ["shared"]`.
 # This complete reference deliberately demonstrates a later multi-profile

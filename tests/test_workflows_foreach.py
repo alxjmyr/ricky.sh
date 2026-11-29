@@ -152,7 +152,7 @@ async def test_foreach_preserves_order_and_item_context_isolation() -> None:
             ],
         }
     )
-    settings = RickySettings(user_data_dir=".test-ricky")
+    settings = RickySettings()
     registry = ToolRegistry([SourceTool(), EchoTool()])
     compiled = compile_workflow(
         spec,
@@ -233,7 +233,7 @@ async def test_foreach_projection_keeps_full_resume_state_out_of_step_output() -
             ],
         }
     )
-    settings = RickySettings(user_data_dir=".test-ricky")
+    settings = RickySettings()
     registry = ToolRegistry([SourceTool(), EchoTool()])
     compiled = compile_workflow(
         spec,
@@ -313,7 +313,7 @@ async def test_large_item_records_remain_resumable_without_becoming_context() ->
             ],
         }
     )
-    settings = RickySettings(user_data_dir=".test-ricky")
+    settings = RickySettings()
     settings.workflow.max_binding_chars = 1_000
     registry = ToolRegistry([SourceTool()])
     compiled = compile_workflow(
@@ -392,7 +392,7 @@ async def test_foreach_cancellation_preserves_completed_items_for_resume() -> No
             ],
         }
     )
-    settings = RickySettings(user_data_dir=".test-ricky")
+    settings = RickySettings()
     echo = InterruptibleEchoTool()
     registry = ToolRegistry([SourceTool(), echo])
     compiled = compile_workflow(
@@ -482,7 +482,7 @@ async def test_foreach_respects_item_parallelism_limit() -> None:
             ],
         }
     )
-    settings = RickySettings(user_data_dir=".test-ricky")
+    settings = RickySettings()
     echo = DelayedEchoTool()
     registry = ToolRegistry([SourceTool(), echo])
     compiled = compile_workflow(

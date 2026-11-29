@@ -101,12 +101,20 @@ class MessagingStore:
             raise ValueError("invalid inbox status")
         return await self._run(self._list_inbox, status, limit)
 
-    async def list_pending_oldest(self, *, limit: int = 50) -> list[InboundMessage]:
+    async def list_pending_oldest(
+        self,
+        *,
+        limit: int = 50,
+        distinct_conversations: bool = False,
+        exclude_conversations: tuple[tuple[str, str, str, str | None], ...] = (),
+    ) -> list[InboundMessage]:
         """Return the globally oldest pending work for ordered dispatch."""
 
         if limit < 1 or limit > 1_000:
             raise ValueError("inbox list limit must be between 1 and 1000")
-        return await self._run(self._list_pending_oldest, limit)
+        return await self._run(
+            self._list_pending_oldest, limit, distinct_conversations, exclude_conversations
+        )
 
     async def get_inbox(self, message_id: str) -> InboundMessage:
         return await self._run(self._get_inbox, _text(message_id, "message id", 100))
@@ -595,17 +603,24 @@ class MessagingStore:
             }
         )
 
-    def _list_pending_oldest(self, limit: int) -> list[InboundMessage]:
+    def _list_pending_oldest(
+        self,
+        limit: int,
+        distinct_conversations: bool = False,
+        exclude_conversations: tuple[tuple[str, str, str, str | None], ...] = (),
+    ) -> list[InboundMessage]:
         with self._connect() as connection:
-            rows = connection.execute(
-                """SELECT * FROM inbox_messages WHERE status = 'pending'
-                ORDER BY received_at ASC, CAST(update_id AS INTEGER) ASC, id ASC LIMIT ?""",
-                (limit,),
+            query = (
+                "SELECT * FROM inbox_messages WHERE status = 'pending' "
+                "ORDER BY received_at ASC, CAST(update_id AS INTEGER) ASC, id ASC"
             )
-            messages = [self._message_from_row(row) for row in rows]
+            if not distinct_conversations:
+                query += " LIMIT ?"
+            rows = connection.execute(query, () if distinct_conversations else (limit,))
             ready: list[InboundMessage] = []
-            blocked: set[tuple[str, str, str, str | None]] = set()
-            for message in messages:
+            blocked = set(exclude_conversations)
+            for row in rows:
+                message = self._message_from_row(row)
                 key = (
                     message.transport,
                     message.account,
@@ -616,6 +631,10 @@ class MessagingStore:
                     blocked.add(key)
                 elif key not in blocked:
                     ready.append(message)
+                    if distinct_conversations:
+                        blocked.add(key)
+                    if len(ready) == limit:
+                        break
             return ready
 
     def _get_inbox(self, message_id: str) -> InboundMessage:

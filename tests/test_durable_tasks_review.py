@@ -31,7 +31,9 @@ _ARGS: dict[str, str] = {
 
 
 async def _context(tmp_path: Path):
-    settings = RickySettings(user_data_dir=str(tmp_path / "user"))
+    settings = RickySettings(
+        user_data_dir=str(tmp_path / "user"), project_data_dir=str(tmp_path / "project-data")
+    )
     store = await DurableTaskStore.create(settings, profile="personal")
     artifacts = TaskArtifactStore(store)
     registry = ToolRegistry(durable_task_tools(store, artifacts))
@@ -253,3 +255,89 @@ async def test_recurring_jobs_accept_declared_parking_and_refuse_undeclared(
             dry_run=True,
             profile_scope=settings.resolve_profile_scope(),
         )
+
+
+async def test_concurrent_parking_publishes_one_task_and_joins_repeated_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    store, artifacts, _, _ = await _context(tmp_path)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original = artifacts.write
+    calls = 0
+
+    async def blocked_write(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            await release.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(artifacts, "write", blocked_write)
+    first = asyncio.create_task(
+        _park(store, artifacts, review_artifacts=_artifacts("first"), session_id="first")
+    )
+    second = None
+    parked = None
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        first.cancel()
+        await asyncio.sleep(0)
+        first.cancel()
+        await asyncio.sleep(0)
+        assert not first.done()
+        second = asyncio.create_task(
+            _park(store, artifacts, review_artifacts=_artifacts("second"), session_id="second")
+        )
+        assert len(await store.search()) == 1
+        assert not second.done()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(first, 5)
+        if second is not None:
+            parked = await asyncio.wait_for(second, 5)
+    assert second is not None
+    assert parked is not None
+    assert parked.reused
+    assert parked.task.lease is None
+    assert (await artifacts.read(parked.task.id, "draft.md")).content == "second"
+    assert len(await store.search()) == 1
+    assert (store.root / "review-locks").is_dir()
+    assert not (tmp_path / "project-data").exists()
+
+
+async def test_parking_dedupe_is_confined_to_selected_profile(tmp_path: Path) -> None:
+    from ricky.durable_tasks.scoped import ScopedDurableTaskStore, ScopedTaskArtifactStore
+    from ricky.profiles import ProfileScope
+
+    settings = RickySettings(user_data_dir=str(tmp_path / "user"))
+    store = await ScopedDurableTaskStore.create(
+        settings, scope=ProfileScope.create("personal", access_profiles=["work"])
+    )
+    artifacts = ScopedTaskArtifactStore(store)
+
+    async def park(profile):
+        return await park_for_review(
+            store=store,
+            artifacts=artifacts,
+            profile=profile,
+            title=_ARGS["title"],
+            objective=_ARGS["objective"],
+            closure_criteria=_ARGS["closure_criteria"],
+            current_summary=_ARGS["current_summary"],
+            next_action=_ARGS["next_action"],
+            dedupe_key=_ARGS["dedupe_key"],
+            review_artifacts=_artifacts("draft"),
+            executor_id="test",
+            session_id="test",
+        )
+
+    work = await park("work")
+    personal = await park(None)
+    assert work.task.profile == "work"
+    assert personal.task.profile == "personal"
+    assert work.task.id != personal.task.id

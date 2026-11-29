@@ -176,12 +176,19 @@ tool = "gmail_search"
 args = { account = { ref = "trigger.account" }, query = { ref = "trigger.query" }, max_results = { ref = "trigger.limit" } }
 
 [[steps]]
+id = "threads"
+kind = "data"
+needs = ["search"]
+operator = "unique"
+args = { items = { ref = "steps.search.output.messages" }, path = "thread_id" }
+
+[[steps]]
 id = "process"
 kind = "foreach"
-needs = ["search"]
-collection = { ref = "steps.search.output.messages" }
+needs = ["threads"]
+collection = { ref = "steps.threads.output.value" }
 item_key = { ref = "item.source.id" }
-outputs = { classification = { ref = "item.steps.classify.output" }, draft = { ref = "item.steps.draft-response.output" }, reply_parked = { ref = "item.steps.park-reply.output" }, attention = { ref = "item.steps.plan-attention.output" }, attention_parked = { ref = "item.steps.park-attention.output" }, information = { ref = "item.steps.information.output" }, context = { ref = "item.steps.gather-context.output" }, memory = { ref = "item.steps.plan-memory.output" } }
+outputs = { thread_id = { ref = "item.source.thread_id" }, classification = { ref = "item.steps.classify.output" }, reply = { status = { ref = "item.steps.park-reply.status" }, error = { ref = "item.steps.park-reply.error" }, task = { ref = "item.steps.park-reply.output" } }, attention = { status = { ref = "item.steps.park-attention.status" }, error = { ref = "item.steps.park-attention.error" }, task = { ref = "item.steps.park-attention.output" } }, information = { ref = "item.steps.information.output" }, memory = { status = { ref = "item.steps.write-memory.status" }, error = { ref = "item.steps.write-memory.error" } } }
 on_item_error = "collect"
 
   [[steps.body]]
@@ -208,14 +215,6 @@ Preserve the supplied message and thread identity (thread_id, message_id, from_a
   result_schema = "classification"
   on_error = "continue"
   retry = { max_attempts = 2, on = ["invalid_output", "provider_error"] }
-
-  [[steps.body]]
-  id = "mark-action-read"
-  kind = "tool"
-  needs = ["classify"]
-  when = { ref = "item.steps.classify.output.category", equals = "action" }
-  tool = "gmail_modify_labels"
-  args = { account = { ref = "trigger.account" }, message_id = { ref = "item.source.id" }, remove_labels = ["UNREAD"] }
 
   [[steps.body]]
   id = "gather-context"
@@ -342,56 +341,67 @@ Slug format: slugs and every related entry must be BARE slugs only — all lower
   args = { title = { ref = "item.steps.plan-memory.output.title" }, type = { ref = "item.steps.plan-memory.output.type" }, summary = { ref = "item.steps.plan-memory.output.summary" }, body = { ref = "item.steps.plan-memory.output.body" }, profile = { ref = "item.steps.plan-memory.output.profile" }, slug = { ref = "item.steps.plan-memory.output.slug" }, tags = { ref = "item.steps.plan-memory.output.tags" }, related = { ref = "item.steps.plan-memory.output.related" }, source = { ref = "item.steps.plan-memory.output.source" } }
 
 [[steps]]
-id = "partition"
-kind = "data"
-needs = ["process"]
-operator = "partition"
-args = { items = { ref = "steps.process.output" }, path = "output.classification.category", categories = { action = "action", inform = "inform", ignore = "ignore" } }
-
-[[steps]]
-id = "mark-inform-read"
+id = "apply-labels"
 kind = "foreach"
-needs = ["partition"]
-collection = { ref = "steps.partition.output.buckets.inform" }
-item_key = { ref = "item.source.key" }
-outputs = { mark_read = { ref = "item.steps.mark-inform.output" } }
+needs = ["process"]
+dependency_policy = "terminal"
+collection = { ref = "steps.search.output.messages" }
+item_key = { ref = "item.source.id" }
+outputs = { message_id = { ref = "item.source.id" }, thread_id = { ref = "item.source.thread_id" }, reply_read = { status = { ref = "item.steps.mark-reply-read.status" }, error = { ref = "item.steps.mark-reply-read.error" } }, attention_read = { status = { ref = "item.steps.mark-attention-read.status" }, error = { ref = "item.steps.mark-attention-read.error" } }, inform_read = { status = { ref = "item.steps.mark-inform.status" }, error = { ref = "item.steps.mark-inform.error" } }, trash = { status = { ref = "item.steps.trash.status" }, error = { ref = "item.steps.trash.error" } } }
 on_item_error = "collect"
+
+  [[steps.body]]
+  id = "thread-result"
+  kind = "data"
+  operator = "lookup"
+  args = { items = { ref = "steps.process.output" }, path = "output.thread_id", equals = { ref = "item.source.thread_id" } }
+
+  [[steps.body]]
+  id = "mark-reply-read"
+  kind = "tool"
+  needs = ["thread-result"]
+  when = { ref = "item.steps.thread-result.output.value.output.reply.status", equals = "completed" }
+  tool = "gmail_modify_labels"
+  args = { account = { ref = "trigger.account" }, message_id = { ref = "item.source.id" }, remove_labels = ["UNREAD"] }
+
+  [[steps.body]]
+  id = "mark-attention-read"
+  kind = "tool"
+  needs = ["thread-result"]
+  when = { ref = "item.steps.thread-result.output.value.output.attention.status", equals = "completed" }
+  tool = "gmail_modify_labels"
+  args = { account = { ref = "trigger.account" }, message_id = { ref = "item.source.id" }, remove_labels = ["UNREAD"] }
 
   [[steps.body]]
   id = "mark-inform"
   kind = "tool"
+  needs = ["thread-result"]
+  when = { ref = "item.steps.thread-result.output.value.output.classification.category", equals = "inform" }
   tool = "gmail_modify_labels"
-  args = { account = { ref = "trigger.account" }, message_id = { ref = "item.source.key" }, remove_labels = ["UNREAD"] }
-
-[[steps]]
-id = "trash-ignore"
-kind = "foreach"
-needs = ["partition"]
-collection = { ref = "steps.partition.output.buckets.ignore" }
-item_key = { ref = "item.source.key" }
-outputs = { trash = { ref = "item.steps.trash.output" } }
-on_item_error = "collect"
+  args = { account = { ref = "trigger.account" }, message_id = { ref = "item.source.id" }, remove_labels = ["UNREAD"] }
 
   [[steps.body]]
   id = "trash"
   kind = "tool"
+  needs = ["thread-result"]
+  when = { ref = "item.steps.thread-result.output.value.output.classification.category", equals = "ignore" }
   tool = "gmail_trash"
-  args = { account = { ref = "trigger.account" }, message_id = { ref = "item.source.key" } }
+  args = { account = { ref = "trigger.account" }, message_id = { ref = "item.source.id" } }
 
 [[steps]]
 id = "compose-summary"
 kind = "model"
-needs = ["process", "mark-inform-read", "trash-ignore"]
+needs = ["process", "apply-labels"]
 dependency_policy = "terminal"
 instruction = """Write a concise triage review for Alex. Lead with the bottom line, then sections:
 
 1) Actions — reply drafts and needs-attention tasks parked for review. Include durable task id when present, recipient/from, subject, action type (reply vs needs_attention), and a one-line gist. Nothing was sent, so never say or imply a reply went out. Note action items whose draft/plan or parking failed.
 2) Needs attention / FYI — inform items he should know, using their information notes.
 3) Deleted — ignore items moved to Trash (subject + from).
-4) Memory — which notes were planned for create/update (profile/title or slug, one-line why), and which action/inform threads were evaluated and skipped for memory.
+4) Memory — report completed, skipped, failed, or blocked writes from their recorded status. A plan is not proof of a write. Do not invent note identities absent from the supplied data.
 
 Use only the supplied run data. Do not invent sends, deletes, or memory writes. If a section is empty, say so briefly. Return only the declared JSON object with markdown-friendly plain text."""
-inputs = { account = { ref = "trigger.account" }, query = { ref = "trigger.query" }, processed = { ref = "steps.process.output" }, partition = { ref = "steps.partition.output" }, informs_marked = { ref = "steps.mark-inform-read.output" }, trashed = { ref = "steps.trash-ignore.output" } }
+inputs = { account = { ref = "trigger.account" }, query = { ref = "trigger.query" }, processed = { ref = "steps.process.output" }, actions = { ref = "steps.apply-labels.output" } }
 result_schema = "triage-summary"
 on_error = "continue"
 retry = { max_attempts = 2, on = ["invalid_output", "provider_error"] }

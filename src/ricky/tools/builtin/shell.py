@@ -4,15 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import os
-import signal
-from contextlib import suppress
 from typing import ClassVar
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from ricky.permissions import GrantScope
 from ricky.tools.base import EffectReceipt, Risk, ToolContext, ToolResult, make_effect_identity
+from ricky.tools.builtin._process import run_captured
 
 
 class RunShellParams(BaseModel):
@@ -57,77 +55,38 @@ class RunShellTool:
     async def run(self, params: BaseModel, ctx: ToolContext) -> ToolResult:
         args = RunShellParams.model_validate(params)
         timeout = args.timeout_seconds or ctx.settings.shell_timeout_seconds
-        startup = asyncio.create_task(
+        captured = await run_captured(
             asyncio.create_subprocess_shell(
                 args.command,
                 cwd=ctx.cwd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 start_new_session=True,
-            )
+            ),
+            timeout=timeout,
+            byte_limit=ctx.settings.shell_output_byte_limit,
         )
-        try:
-            process = await asyncio.shield(startup)
-        except asyncio.CancelledError:
-            while not startup.done():
-                try:
-                    await asyncio.shield(startup)
-                except asyncio.CancelledError:
-                    pass
-                except OSError:
-                    break
-            try:
-                process = startup.result()
-            except OSError:
-                pass
-            else:
-                await _stop_shell(process)
-            raise
-        try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(process.communicate(), timeout)
-        except TimeoutError:
-            await _stop_shell(process)
-            return ToolResult(
-                content=f"Command timed out after {timeout:g}s",
-                is_error=True,
-                effect_receipt=EffectReceipt(disposition="performed"),
-            )
-        except asyncio.CancelledError:
-            await _stop_shell(process)
-            raise
-
-        stdout = stdout_bytes.decode(errors="replace")
-        stderr = stderr_bytes.decode(errors="replace")
+        stdout = captured.stdout.decode(errors="replace")
+        stderr = captured.stderr.decode(errors="replace")
         content = (
-            f"exit_code: {process.returncode}\n"
+            f"exit_code: {captured.returncode}\n"
             f"stdout:\n{stdout or '[empty]'}\n"
             f"stderr:\n{stderr or '[empty]'}"
         )
+        if captured.timed_out:
+            content = f"Command timed out after {timeout:g}s\n{content}"
+        omitted = captured.stdout_omitted + captured.stderr_omitted
+        if omitted:
+            content = (
+                f"[Incomplete output: {omitted} bytes were discarded by the output ceiling. "
+                "The command was not replayed. Narrow output for any follow-up inspection.]\n"
+                + content
+            )
         return ToolResult(
             content=content,
-            is_error=process.returncode != 0,
+            is_error=captured.returncode != 0 or captured.timed_out,
             effect_receipt=EffectReceipt(
                 disposition="performed",
-                provider_reference=f"exit:{process.returncode}",
+                provider_reference=f"exit:{captured.returncode}",
             ),
         )
-
-
-async def _stop_shell(process: asyncio.subprocess.Process) -> None:
-    """Reap the command and pipe-holding children, even if its shell already exited."""
-    cleanup = asyncio.create_task(_reap_shell(process))
-    interrupted = False
-    while not cleanup.done():
-        try:
-            await asyncio.shield(cleanup)
-        except asyncio.CancelledError:
-            interrupted = True
-    cleanup.result()
-    if interrupted:
-        raise asyncio.CancelledError
-
-
-async def _reap_shell(process: asyncio.subprocess.Process) -> None:
-    with suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGKILL)
-    await process.communicate()

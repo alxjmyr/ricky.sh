@@ -184,6 +184,45 @@ async def test_list_events_uses_defaults_query_expansion_and_local_render(
     await client.aclose()
 
 
+async def test_event_continuation_preserves_window_and_does_not_skip_items(tmp_path: Path) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/users/me/settings/timezone"):
+            return httpx.Response(200, json={"value": "UTC"})
+        requests.append(request)
+        second = request.url.params.get("pageToken") == "later"
+        return httpx.Response(
+            200,
+            json={
+                "items": [_event_payload("second" if second else "first")],
+                **({} if second else {"nextPageToken": "later"}),
+            },
+        )
+
+    client = _client(handler)
+    args = GcalListEventsParams(
+        account="work",
+        time_min="2026-07-24T00:00:00Z",
+        time_max="2026-07-25T00:00:00Z",
+        max_results=1,
+    )
+    try:
+        tool = GcalListEventsTool(client)
+        first = await tool.run(args, _context(tmp_path))
+        assert 'page_token="later"' in first.content
+        assert 'time_min="2026-07-24T00:00:00+00:00"' in first.content
+        last = await tool.run(args.model_copy(update={"page_token": "later"}), _context(tmp_path))
+        assert "event second" in last.content and "event first" not in last.content
+        assert "page_token=" not in last.content
+        assert requests[0].url.params["timeMin"] == requests[1].url.params["timeMin"]
+        assert requests[0].url.params["timeMax"] == requests[1].url.params["timeMax"]
+        with pytest.raises(ValidationError, match="continuation requires"):
+            GcalListEventsParams(account="work", page_token="later")
+    finally:
+        await client.aclose()
+
+
 async def test_get_event_escapes_ids_and_renders_complete_event(tmp_path: Path) -> None:
     requests: list[httpx.Request] = []
 

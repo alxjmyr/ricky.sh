@@ -116,6 +116,19 @@ workflow tool steps continue dispatching through their compiled contracts.
 Skills may recommend a tool selection as prompt instructions; skill activation
 and `allowed-tools` metadata do not load schemas automatically.
 
+## Retrieval completeness and resource bounds
+
+Bounded output must state when a scan or upstream page is incomplete. Readers with
+upstream continuations retain those cursors; bounded message bodies expose exact
+follow-up ranges. Inline truncation must not imply complete evidence. Artifact
+offloading preserves only content admitted by the tool and cannot recover text a
+tool discarded before returning it.
+
+Host file readers execute under a killable owner with configured scan, output, and
+time ceilings. Shell capture drains both streams while retaining bounded previews
+and reporting omitted bytes. Output overflow never authorizes effect replay.
+Failure and repeated cancellation settle owned workers before releasing resources.
+
 ## Ricky-state mutations
 
 Use `effect_kind = "ricky_state"` for mutations inside a Ricky-owned storage

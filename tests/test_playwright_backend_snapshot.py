@@ -425,3 +425,109 @@ async def test_visual_candidate_rejects_reordered_action_locator(
             await page._visual_candidate(locator, frame=cast(Any, object()), viewport=viewport)
         assert error.value.failure.code == "stale_target"
     assert disposed == [True]
+
+
+@pytest.mark.parametrize("outcome", ["success", "error", "cancel"])
+async def test_semantic_enrichment_is_bounded_ordered_and_joins_repeated_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    from playwright.async_api import Error as PlaywrightError
+
+    content = "\n".join(f'- button "Control {index}" [ref=e{index}]' for index in range(25))
+    page, _ = _page(content, operation_timeout_seconds=5)
+    gates = [asyncio.Event() for _ in range(25)]
+    batch_ready, cleanup_ready, cleanup_release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    started: list[int] = []
+    cleaned: list[int] = []
+
+    async def resolve(ref: str, *, allow_ambiguous: bool = False) -> None:
+        assert allow_ambiguous
+        index = int(ref[1:])
+        started.append(index)
+        if len(started) == 8:
+            batch_ready.set()
+        try:
+            await gates[index].wait()
+            if outcome == "error":
+                raise PlaywrightError("controlled semantic failure")
+        finally:
+            if outcome == "cancel":
+                cleaned.append(index)
+                if len(cleaned) == 8:
+                    cleanup_ready.set()
+                await cleanup_release.wait()
+            else:
+                cleaned.append(index)
+
+    monkeypatch.setattr(page, "_resolve_target", resolve)
+    owner = asyncio.create_task(page.snapshot(depth=7, character_limit=10000))
+    try:
+        await asyncio.wait_for(batch_ready.wait(), 2)
+        assert started == list(range(8))
+        if outcome == "success":
+            for index in reversed(range(25)):
+                gates[index].set()
+                await asyncio.sleep(0)
+            snapshot = await asyncio.wait_for(owner, 2)
+            assert [item.ref for item in snapshot.targets] == [f"e{i}" for i in range(25)]
+            assert page._semantic_targets == snapshot.targets
+        elif outcome == "error":
+            gates[3].set()
+            with pytest.raises(BrowserError, match="semantic browser snapshot failed"):
+                await asyncio.wait_for(owner, 2)
+            assert page._semantic_targets == ()
+        else:
+            owner.cancel()
+            await asyncio.wait_for(cleanup_ready.wait(), 2)
+            owner.cancel()
+            await asyncio.sleep(0)
+            assert not owner.done()
+            cleanup_release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(owner, 2)
+            assert page._semantic_targets == ()
+        assert sorted(cleaned) == sorted(started)
+    finally:
+        cleanup_release.set()
+        owner.cancel()
+        await asyncio.gather(owner, return_exceptions=True)
+
+
+async def test_semantic_timeout_joins_native_handle_disposal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    content = "\n".join(f'- button "Control {index}" [ref=e{index}]' for index in range(8))
+    page, raw = _page(content, operation_timeout_seconds=0.05)
+    handles: list[Any] = []
+    disposed: list[Any] = []
+    all_started = asyncio.Event()
+
+    class Handle:
+        async def owner_frame(self) -> None:
+            handles.append(self)
+            if len(handles) == 8:
+                all_started.set()
+            await asyncio.Event().wait()
+
+        async def dispose(self) -> None:
+            await asyncio.sleep(0)
+            disposed.append(self)
+
+    async def count() -> int:
+        return 1
+
+    async def element_handle() -> Handle:
+        return Handle()
+
+    locator = SimpleNamespace(count=count, element_handle=element_handle)
+    monkeypatch.setattr(raw, "locator", lambda _: locator, raising=False)
+    with pytest.raises(BrowserError) as failure:
+        await page.snapshot(depth=7, character_limit=10000)
+    assert failure.value.failure.code == "operation_timeout"
+    assert all_started.is_set()
+    assert len(handles) == 8
+    assert set(disposed) == set(handles)
+    assert page._semantic_targets == ()

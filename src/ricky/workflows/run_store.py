@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import os
 import tempfile
 from collections.abc import Callable
@@ -47,6 +48,26 @@ class WorkflowRunStore:
         if not run_id.startswith("workflow_") or not run_id.removeprefix("workflow_").isalnum():
             raise ValueError(f"invalid workflow run id: {run_id!r}")
         return self.root(scope) / f"{run_id}.json"
+
+    @contextmanager
+    def ownership(self, run_id: str):
+        """Exclude other execution and recovery owners for one run's lifetime.
+
+        This lock is separate from atomic checkpoint replacement. Never unlink
+        it: another process may already have opened the same inode.
+        """
+
+        target = self.path(run_id, "user")
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        descriptor = os.open(target.with_suffix(".owner.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError(f"workflow run {run_id!r} already has an active owner") from exc
+            yield
+        finally:
+            os.close(descriptor)
 
     async def save(self, run: WorkflowRun) -> None:
         """Write one atomic checkpoint without replacing a valid file on failure."""
@@ -95,6 +116,12 @@ class WorkflowRunStore:
     ) -> WorkflowRun:
         """Mark one non-completed run abandoned."""
 
+        with self.ownership(run_id):
+            return await self._abandon_owned(run_id, scope=scope, profile_scope=profile_scope)
+
+    async def _abandon_owned(
+        self, run_id: str, *, scope: Literal["project", "user"], profile_scope: ProfileScope
+    ) -> WorkflowRun:
         run = await self.load(run_id, scope=scope, profile_scope=profile_scope)
         if run.status in {"completed", "completed_with_errors"}:
             raise ValueError(f"cannot abandon completed workflow run {run_id!r}")
@@ -116,6 +143,24 @@ class WorkflowRunStore:
     ) -> WorkflowRun:
         """Resolve one in-doubt effect from explicit external knowledge."""
 
+        with self.ownership(run_id):
+            return await self._reconcile_owned(
+                run_id,
+                execution_address,
+                completed=completed,
+                scope=scope,
+                profile_scope=profile_scope,
+            )
+
+    async def _reconcile_owned(
+        self,
+        run_id: str,
+        execution_address: str,
+        *,
+        completed: bool,
+        scope: Literal["project", "user"],
+        profile_scope: ProfileScope,
+    ) -> WorkflowRun:
         run = await self.load(run_id, scope=scope, profile_scope=profile_scope)
         entry = next(
             (
@@ -215,8 +260,6 @@ class WorkflowRunStore:
 @contextmanager
 def _advisory_lock(path: Path):
     """Hold a process-level exclusive advisory lock for one run mutation."""
-
-    import fcntl
 
     with path.open("a+b") as stream:
         os.fchmod(stream.fileno(), 0o600)

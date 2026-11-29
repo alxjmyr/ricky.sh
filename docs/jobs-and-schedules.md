@@ -309,6 +309,9 @@ read tools it needs and exact mutation permissions if it must advance tasks.
 Ricky injects source-accounting tools; the job records a disposition for each
 candidate or stream item instead of writing cursors directly. Workflow-backed jobs
 cannot declare these sources; pass their inputs through workflow arguments.
+Task-source limits bound selected candidates after cooldown filtering and ranking.
+Cooling tasks at the start of a search do not hide eligible tasks on later pages;
+due work is ranked before future work, then by priority and consideration history.
 
 Task-source `due_before` values must include a timezone offset, such as
 `2026-08-25T17:00:00+00:00`. Ricky normalizes offset-aware values to UTC before comparing source

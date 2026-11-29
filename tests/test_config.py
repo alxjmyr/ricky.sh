@@ -11,6 +11,7 @@ from pydantic import SecretStr, ValidationError
 from ricky.config import (
     AuthoritySettings,
     ContextCompactionSettings,
+    FileToolSettings,
     GatewayRouteSettings,
     GatewaySettings,
     GmailSettings,
@@ -42,6 +43,16 @@ def test_automatic_compaction_defaults_and_json_round_trip() -> None:
     assert policy.auto_trigger_ratio == 0.9
     assert policy.auto_target_ratio == 0.65
     assert ContextCompactionSettings.model_validate_json(policy.model_dump_json()) == policy
+
+
+def test_host_tool_resource_limits_are_typed_and_round_trip() -> None:
+    policy = FileToolSettings()
+    assert FileToolSettings.model_validate_json(policy.model_dump_json()) == policy
+    for field in ("timeout_seconds", "scan_entry_limit", "scan_byte_limit", "result_char_limit"):
+        with pytest.raises(ValidationError):
+            FileToolSettings.model_validate({field: 0})
+    with pytest.raises(ValidationError):
+        RickySettings(shell_output_byte_limit=0)
 
 
 @pytest.mark.parametrize(

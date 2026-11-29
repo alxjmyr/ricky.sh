@@ -82,13 +82,35 @@ class SupportsMediaResolver(Protocol):
 
 async def collect(stream: AsyncIterable[StreamEvent]) -> tuple[Message, Usage]:
     """Collect a stream into its final assistant message and usage."""
+    response = await _collect_response(stream, allow_unterminated=True)
+    return response.message, response.usage
+
+
+class IncompleteResponseError(RuntimeError):
+    """A provider stopped before completing its requested response."""
+
+
+def require_complete_response(response: MessageDone) -> None:
+    """Reject token exhaustion without discarding partial output or usage."""
+    if response.stop_reason in {"length", "max_tokens"}:
+        raise IncompleteResponseError("Model output reached its token limit before completion.")
+
+
+async def collect_response(stream: AsyncIterable[StreamEvent]) -> MessageDone:
+    """Collect terminal metadata as well as content for isolated task owners."""
+    return await _collect_response(stream, allow_unterminated=False)
+
+
+async def _collect_response(
+    stream: AsyncIterable[StreamEvent], *, allow_unterminated: bool
+) -> MessageDone:
     text = ""
     thinking = ""
     tool_calls: dict[int, ToolCallState] = {}
 
     async for event in stream:
         if isinstance(event, MessageDone):
-            return event.message, event.usage
+            return event
         if isinstance(event, TextDelta):
             text += event.delta
         elif isinstance(event, ThinkingDelta):
@@ -101,4 +123,6 @@ async def collect(stream: AsyncIterable[StreamEvent]) -> tuple[Message, Usage]:
                 state.name = event.name
             state.args_json += event.args_delta
 
-    return assembled_message(text, thinking, tool_calls), Usage()
+    if not allow_unterminated:
+        raise IncompleteResponseError("Provider stream ended without a terminal response.")
+    return MessageDone(message=assembled_message(text, thinking, tool_calls))

@@ -533,6 +533,17 @@ class WebSearchSettings(BaseModel):
         return _user_data_relative_path(value, setting="web_search.download_dir")
 
 
+class FileToolSettings(BaseModel):
+    """Installation-owned resource ceilings for isolated host file readers."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    timeout_seconds: float = Field(default=10.0, gt=0)
+    scan_entry_limit: int = Field(default=100_000, ge=1)
+    scan_byte_limit: int = Field(default=67_108_864, ge=1)
+    result_char_limit: int = Field(default=262_144, ge=1_000)
+
+
 class WorkflowSettings(BaseModel):
     """Workflow runner defaults and load-time limits."""
 
@@ -2234,6 +2245,8 @@ class RickySettings(BaseSettings):
 
     # --- Tools ------------------------------------------------------------
     shell_timeout_seconds: float = 120.0
+    shell_output_byte_limit: int = Field(default=1_048_576, ge=1_024)
+    file_tools: FileToolSettings = Field(default_factory=FileToolSettings)
     google: GoogleSettings = Field(default_factory=GoogleSettings)
     google_oauth_clients: dict[str, GoogleOAuthClientSettings] = Field(default_factory=dict)
     gmail: GmailSettings = Field(default_factory=GmailSettings)

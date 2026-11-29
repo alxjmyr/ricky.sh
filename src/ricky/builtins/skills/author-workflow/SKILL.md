@@ -1,6 +1,6 @@
 ---
 name: author-workflow
-description: Interview the user about a repeatable process, create or convert a project- or profile-owned typed Workflow V2 execution DAG, validate it within the intended profile scope until clean, and show the compiled graph for approval. Use when the user asks to create, redesign, or migrate a Ricky workflow.
+description: Interview the user about a repeatable process, create or convert a profile-owned typed Workflow V2 execution DAG, validate it within the intended profile scope until clean, and show the compiled graph for approval. Use when the user asks to create, redesign, or migrate a Ricky workflow.
 ---
 
 # Author a Workflow V2 execution graph
@@ -76,8 +76,8 @@ complete bundle into an accessible profile and use that qualified identity.
 - Start with `version = 2`, `name`, and `description`. Do not use `entry`,
   transition tables, back-edges, or `__end__`.
 - Do not add a `profile` key to `workflow.toml`. The bundle location
-  establishes a profile workflow's owner; the invocation establishes a project
-  workflow's owner and the complete runtime scope. Use `<profile>/<name>` in
+  establishes the workflow's owner; the invocation establishes the complete
+  runtime scope and any project working directory. Use `<profile>/<name>` in
   commands. Use an unqualified name only when it resolves to exactly one
   accessible workflow.
 - Declare dependencies with `needs`. A step with no dependencies is a root.
@@ -102,7 +102,7 @@ complete bundle into an accessible profile and use that qualified identity.
   profile-qualified id exposed in the session's accessible resource catalog.
   Say so in the argument description and give a qualified example such as
   `personal/personal`. Do not use an unqualified local name as a default. A
-  project or shared workflow that can run under multiple primary profiles
+  shared workflow that can run under multiple primary profiles
   should normally require the resource argument rather than silently choose
   one profile's account.
 - Use typed value expressions. Read data with `{ ref = "..." }`. Use a
@@ -125,7 +125,9 @@ complete bundle into an accessible profile and use that qualified identity.
 - Use `agent` only for a bounded investigation that needs allowlisted
   read-only tools. Never give an agent step an effect tool.
 - Use `data` for deterministic `project`, `filter`, `partition`, `sort`,
-  `limit`, or `merge` operations. Do not ask a model to perform these tasks.
+  `limit`, `merge`, `unique`, or `lookup` operations. `unique` keeps the first
+  item per exact JSON key; `lookup` requires exactly one matching item.
+  Do not ask a model to perform these tasks.
 - Use `check` for a deterministic condition or trusted authored shell check.
 - Use `approval` with `confirm` or stable-key `select` mode for explicit user
   intent. Tool permission remains a separate authorization boundary.

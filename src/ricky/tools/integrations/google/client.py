@@ -13,12 +13,22 @@ from collections.abc import Collection, Mapping
 from typing import Any, ClassVar, Protocol
 
 import httpx
+from pydantic import BaseModel, ConfigDict, JsonValue
 
 READ_RETRY_LIMIT = 2
 PAGE_CAP = 5
 MAX_RETRY_AFTER_SECONDS = 30.0
 
 QueryValue = str | int | float | bool | None | list[str]
+
+
+class GooglePage(BaseModel):
+    """One bounded collection with an exact upstream continuation."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    items: list[dict[str, JsonValue]]
+    next_page_token: str | None = None
 
 
 class GoogleAuthLike(Protocol):
@@ -193,22 +203,51 @@ class GoogleApiClient:
         page_cap: int = PAGE_CAP,
         max_items: int | None = None,
     ) -> tuple[list[dict[str, Any]], bool]:
-        """Follow nextPageToken up to a hard cap; return items and truncation."""
+        """Compatibility collection API; interactive readers use the cursor variant."""
+        page = await self.call_paginated_result(
+            account,
+            path,
+            params=params,
+            items_key=items_key,
+            page_cap=page_cap,
+            max_items=max_items,
+        )
+        return page.items, page.next_page_token is not None
+
+    async def call_paginated_result(
+        self,
+        account: str,
+        path: str,
+        *,
+        params: Mapping[str, QueryValue],
+        items_key: str,
+        page_cap: int = PAGE_CAP,
+        max_items: int | None = None,
+        page_token: str | None = None,
+    ) -> GooglePage:
+        """Keep the cursor when a bounded list stops before its source is exhausted."""
         items: list[dict[str, Any]] = []
-        token = ""
+        token = page_token or ""
         for _ in range(page_cap):
             page_params = dict(params)
             if token:
                 page_params["pageToken"] = token
+            if max_items is not None:
+                page_params["maxResults"] = max_items - len(items)
             payload = await self.call(account, "GET", path, params=page_params)
             raw_items = payload.get(items_key) or []
             items.extend(item for item in raw_items if isinstance(item, dict))
             token = str(payload.get("nextPageToken") or "")
             if max_items is not None and len(items) >= max_items:
-                return items[:max_items], bool(token or len(items) > max_items)
+                if len(items) > max_items:
+                    raise self._transport_error(
+                        f"{self.service_label} list exceeded its requested page size; "
+                        "no items were silently discarded"
+                    )
+                return GooglePage(items=items, next_page_token=token or None)
             if not token:
-                return items, False
-        return items[:max_items] if max_items is not None else items, True
+                return GooglePage(items=items)
+        return GooglePage(items=items, next_page_token=token or None)
 
     async def aclose(self) -> None:
         """Close the service API HTTP client."""

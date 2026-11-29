@@ -9,6 +9,7 @@ import json
 import os
 import threading
 from collections.abc import Collection
+from contextlib import suppress
 from email import policy
 from email.parser import BytesParser
 from pathlib import Path
@@ -53,6 +54,8 @@ from ricky.tools.integrations.gmail.tools import (
     GmailTrashParams,
     GmailTrashTool,
     OutboundMessageParams,
+    _fetch_metadata,
+    _metadata_and_labels,
 )
 from ricky.tools.integrations.gmail.types import GmailSendResult
 from ricky.tools.integrations.google import GoogleAuthError
@@ -284,6 +287,140 @@ async def test_read_message_and_thread_render_full_bodies(tmp_path: Path) -> Non
     assert "Complete message body" in message.content
     assert "[work] Thread t1 (2 message(s))" in thread.content
     assert "First" in thread.content and "Second" in thread.content
+
+
+async def test_long_body_remains_recoverable_by_exact_character_range(tmp_path: Path) -> None:
+    body = "x" * 1_000 + "Required final action."
+    fake = FakeGmail({("GET", "messages/m1"): httpx.Response(200, json=_message(body=body))})
+    client = fake.client()
+    tool = GmailReadMessageTool(client)
+    try:
+        first = await tool.run(
+            GmailReadMessageParams(account="work", message_id="m1", body_limit=1_000),
+            _ctx(tmp_path),
+        )
+        assert "Required final action." not in first.content
+        assert "body_offset=1000" in first.content
+        last = await tool.run(
+            GmailReadMessageParams(account="work", message_id="m1", body_offset=1_000),
+            _ctx(tmp_path),
+        )
+        assert "Required final action." in last.content
+        assert "body truncated" not in last.content
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize("kind", ["messages", "drafts"])
+async def test_bounded_gmail_lists_preserve_exact_next_page(tmp_path: Path, kind: str) -> None:
+    def listing(request: httpx.Request) -> httpx.Response:
+        second = request.url.params.get("pageToken") == "next-page"
+        item_id = "second" if second else "first"
+        return httpx.Response(
+            200,
+            json={
+                kind: [{"id": item_id}],
+                **({} if second else {"nextPageToken": "next-page"}),
+            },
+        )
+
+    fake = FakeGmail({("GET", kind): listing})
+    for item_id in ("first", "second"):
+        message = _message(message_id=item_id)
+        payload = {"id": item_id, "message": message} if kind == "drafts" else message
+        fake.routes[("GET", f"{kind}/{item_id}")] = httpx.Response(200, json=payload)
+    client = fake.client()
+    try:
+        if kind == "messages":
+            tool = GmailSearchTool(client)
+            first_args = GmailSearchParams(account="work", query="is:unread", max_results=1)
+        else:
+            tool = GmailListDraftsTool(client)
+            first_args = GmailListDraftsParams(account="work", max_results=1)
+        first = await tool.run(first_args, _ctx(tmp_path))
+        assert 'page_token="next-page"' in first.content
+        second = await tool.run(
+            first_args.model_copy(update={"page_token": "next-page"}), _ctx(tmp_path)
+        )
+        assert "message second" in second.content
+        assert "message first" not in second.content
+        assert "More results remain" not in second.content
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize("failure", ["metadata", "labels"])
+async def test_metadata_failure_joins_active_and_waiting_siblings(failure: str) -> None:
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+    calls: list[str] = []
+    settled: set[str] = set()
+
+    class Client:
+        async def call(self, account, method, path, **kwargs):
+            calls.append(path)
+            if path == "fail":
+                await started.wait()
+                raise GmailError("metadata failed")
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                settled.add(path)
+                stopped.set()
+
+        async def label_map(self, account):
+            await started.wait()
+            raise GmailError("labels failed")
+
+    client = cast(GmailClient, Client())
+    async with asyncio.timeout(5):
+        with pytest.raises(GmailError, match=f"{failure} failed"):
+            if failure == "metadata":
+                await _fetch_metadata(client, "work", ["fail", *[f"item-{i}" for i in range(20)]])
+            else:
+                await _metadata_and_labels(client, "work", [f"item-{i}" for i in range(20)])
+    assert stopped.is_set()
+    assert settled == set(calls) - {"fail"}
+    # The failing request releases its slot before TaskGroup receives its done
+    # callback, so one queued request may start. Remaining waiters must not run.
+    assert len(calls) < 20
+
+
+async def test_metadata_repeated_cancellation_waits_for_child_cleanup() -> None:
+    started = asyncio.Event()
+    cleaning = asyncio.Event()
+    release = asyncio.Event()
+    settled = asyncio.Event()
+
+    class Client:
+        async def call(self, account, method, path, **kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await release.wait()
+                settled.set()
+
+    task = asyncio.create_task(_fetch_metadata(cast(GmailClient, Client()), "work", ["one"]))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        task.cancel()
+        await asyncio.wait_for(cleaning.wait(), 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        assert settled.is_set()
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        with suppress(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
 
 
 async def test_list_labels_and_drafts(tmp_path: Path) -> None:
@@ -983,9 +1120,10 @@ async def test_download_reconciles_rotated_id_by_unique_mime_type_alone(
 @pytest.mark.parametrize(
     ("group_id", "step_id", "operation"),
     [
-        ("process", "mark-action-read", "modify"),
-        ("mark-inform-read", "mark-inform", "modify"),
-        ("trash-ignore", "trash", "trash"),
+        ("apply-labels", "mark-reply-read", "modify"),
+        ("apply-labels", "mark-attention-read", "modify"),
+        ("apply-labels", "mark-inform", "modify"),
+        ("apply-labels", "trash", "trash"),
     ],
 )
 async def test_triage_message_effects_survive_new_mail_and_legacy_thread_receipts(
@@ -1003,9 +1141,7 @@ async def test_triage_message_effects_survive_new_mail_and_legacy_thread_receipt
 
     path = bundled_workflows_dir() / "email-triage" / "workflow.toml"
     spec = parse_workflow_toml(path.read_text(), source=str(path))
-    process = next(step for step in spec.steps if step.id == "process")
     group = next(step for step in spec.steps if step.id == group_id)
-    assert isinstance(process, ForeachStep)
     assert isinstance(group, ForeachStep)
     step = next(step for step in group.body if step.id == step_id)
     assert isinstance(step, ToolStep)
@@ -1057,7 +1193,7 @@ async def test_triage_message_effects_survive_new_mail_and_legacy_thread_receipt
         # return an older message identity; mutations must use the search item.
         for message_id in ["m1", "m2"]:
             source = {"id": message_id, "thread_id": "t1"}
-            key = resolve_value(process.item_key, {"item": {"source": source}})
+            key = resolve_value(group.item_key, {"item": {"source": source}})
             args = resolve_mapping(
                 step.args,
                 {

@@ -368,7 +368,7 @@ async def test_drill_11_a_malformed_update_never_stops_an_unrelated_loop(
         async def _noop_list(self) -> list[Any]:
             return []
 
-        async def worker_once(self, *, scope) -> list[Any]:  # type: ignore[no-untyped-def]
+        async def worker_once(self, *, scope, claim_limit=None) -> list[Any]:  # type: ignore[no-untyped-def]
             del scope
             await asyncio.sleep(0.01)
             return []
@@ -519,7 +519,7 @@ async def test_startup_recovery_runs_before_any_loop_claims_work(tmp_path: Path)
         async def _noop_list(self) -> list[Any]:
             return []
 
-        async def worker_once(self, *, scope) -> list[Any]:  # type: ignore[no-untyped-def]
+        async def worker_once(self, *, scope, claim_limit=None) -> list[Any]:  # type: ignore[no-untyped-def]
             del scope
             await asyncio.sleep(0.01)
             return []

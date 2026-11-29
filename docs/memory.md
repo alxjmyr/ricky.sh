@@ -42,6 +42,9 @@ bodies with the read-only `recall` tool when they are relevant. Recall uses dete
 slug, type, profile, and tag matching. It does not use an embedding service or send the complete
 memory store to a third party for retrieval.
 
+Catalog and recall reads refresh changed notes from other runtimes, so a resident chat
+can observe a job's updates without restarting. Unchanged note bodies remain cached.
+
 ## Choose profile access
 
 Every session includes `shared` and one primary profile. Start a work session with:

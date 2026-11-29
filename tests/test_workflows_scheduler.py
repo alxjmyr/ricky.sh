@@ -7,6 +7,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import ClassVar
 
+import pytest
 from pydantic import BaseModel, ConfigDict
 
 from ricky.agent.session import AgentSession
@@ -65,7 +66,7 @@ class ControlledReadTool:
 
 
 def _settings() -> RickySettings:
-    return RickySettings(user_data_dir=".test-ricky")
+    return RickySettings()
 
 
 def _runner(
@@ -428,3 +429,65 @@ async def test_fail_fast_cancels_and_awaits_independent_owned_branch() -> None:
     assert run.steps["fails"].status == "failed"
     assert run.steps["slow"].status == "interrupted"
     assert tool.active == 0
+
+
+@pytest.mark.parametrize("kind", ["model", "agent"])
+async def test_runner_applies_private_request_budget_and_emits_rejection_metrics(kind: str) -> None:
+    from collections.abc import AsyncIterator
+
+    from ricky.agent.events import WorkflowEvent
+    from ricky.llm import CompletionRequest, Message, MessageDone, StreamEvent
+
+    class Provider:
+        name = "scripted"
+
+        def __init__(self) -> None:
+            self.requests: list[CompletionRequest] = []
+
+        async def stream(self, request: CompletionRequest) -> AsyncIterator[StreamEvent]:
+            self.requests.append(request)
+            yield MessageDone(message=Message.text("assistant", '{"answer":"done"}'))
+
+        async def aclose(self) -> None:
+            pass
+
+    step: dict[str, object] = {
+        "id": "investigate",
+        "kind": kind,
+        "instruction": "Inspect the supplied evidence.",
+        "inputs": {"evidence": "large evidence " * 400},
+        "result_schema": "result",
+    }
+    if kind == "agent":
+        step["tools"] = ["controlled_read"]
+    runner, _ = _runner(
+        {
+            "version": 2,
+            "name": "bounded-private-task",
+            "description": "Budgeted task.",
+            "schemas": {
+                "result": {
+                    "type": "object",
+                    "required": ["answer"],
+                    "properties": {"answer": {"type": "string"}},
+                }
+            },
+            "steps": [step],
+        },
+        ControlledReadTool(),
+    )
+    provider = Provider()
+    runner.provider = provider
+    runner.settings = runner.settings.model_copy(update={"context_char_limit": 1000})
+    run = await runner.start({})
+    assert run.status == "failed"
+    assert provider.requests == []
+    rejected = [
+        event
+        for event in runner.events
+        if isinstance(event, WorkflowEvent) and event.action == "context_debug"
+    ]
+    assert len(rejected) == 1
+    requests = rejected[0].details["requests"]
+    assert isinstance(requests, list) and len(requests) == 1
+    assert isinstance(requests[0], dict) and requests[0]["admitted"] is False

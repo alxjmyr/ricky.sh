@@ -315,6 +315,10 @@ ricky gateway inbox dismiss MESSAGE_ID
 Polling persists one inbound batch. Delivery processes one notification batch. Processing handles
 one bounded pending-inbox batch. These commands do not replace the long-running gateway.
 
+The long-running gateway refills available conversation and execution slots as each
+operation finishes. Messages in one conversation remain ordered; another conversation
+can progress while it waits. A failed batch cancels and joins its owned child work.
+
 If an outbound send has no reliable receipt, Ricky records it as in doubt and does not retry it
 automatically. Inspect Telegram before you reconcile or retry delivery. See
 [Operations](operations.md).
