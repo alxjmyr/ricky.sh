@@ -169,6 +169,8 @@ inherit this gateway-specific delivery dependency.
 Job runners also expose `report_task_outcome` as a run-local reporting operation.
 It assesses the requested result separately from action receipts. The report adds
 no capabilities or effect authority and is invalidated by later tool requests.
+Every agent job requires a current report before success, including read-only and
+dry-run work. Missing reports remain uncertain without automatic replay.
 Normal transcript and run persistence own its audit; the tool writes no durable
 state itself. Completed model assessments never override unresolved effect evidence.
 

@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from job_outcome_support import completed_outcome
 from ricky.config import ExecutionSettings, MessagingSettings, RickySettings
 from ricky.durable_tasks.scoped import ScopedDurableTaskStore
 from ricky.executions.dispatcher import ExecutionDispatcher, _bounded_result, _execution_outcome
@@ -34,6 +35,12 @@ class ScriptedProvider:
 
     async def stream(self, request: CompletionRequest) -> AsyncIterator[StreamEvent]:
         self.requests.append(request)
+        if len(self.requests) == 1:
+            yield completed_outcome(
+                summary=self.text,
+                evidence=["The requested brief has been prepared for the final response."],
+            )
+            return
         yield MessageDone(message=Message.text("assistant", self.text))
 
     async def aclose(self) -> None:

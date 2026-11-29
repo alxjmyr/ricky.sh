@@ -38,7 +38,9 @@ class ReportTaskOutcomeTool:
     name = "report_task_outcome"
     description = (
         "Report whether the requested task completed, is blocked, or has an uncertain "
-        "outcome. Cite observed results in evidence. A performed browser action, entered "
+        "outcome. Every agent job requires a current report before it can succeed, "
+        "including research and drafting. Cite observed results in evidence. "
+        "A performed browser action, entered "
         "OTP, or dismissed dialog alone does not prove a purchase or login completed. "
         "Use uncertain when a submitted transaction cannot be confirmed. Call after "
         "all inspection and before your final answer. Further tool calls invalidate "

@@ -29,9 +29,16 @@ Named version 3 jobs support two execution modes:
 
 Agent jobs also receive a runner-owned `report_task_outcome` tool. It reports
 completion, a known blocker, or an uncertain result with observed evidence; it
-does not grant access to additional resources. For browser transaction work, the
-agent must provide this report before the run can succeed. Action receipts and
-runtime failures still take precedence over the agent's assessment.
+does not grant access to additional resources. Every agent job must provide a current
+report before the run can succeed, including research, drafting, and dry runs.
+A missing report leaves the run uncertain; later tool calls invalidate an earlier
+report. Research and drafting evidence should identify inspected sources or the
+produced artifact. Changed-state tasks should inspect the resulting state. Runtime
+failures, unresolved effect receipts, and incomplete recurring-source accounting
+take precedence over the agent's assessment.
+The report call and final answer use the normal iteration and token budgets;
+leave room for both when setting a job's limits. A missing report does not trigger
+an automatic retry of the task.
 
 Both modes can use explicitly authorized Ricky-state mutations or guarded external effects. Risk
 class does not determine unattended eligibility: a mutating or destructive tool can run when its

@@ -13,6 +13,7 @@ import pytest
 from pydantic import JsonValue
 
 from authority_support import install_sandbox_runtime
+from job_outcome_support import completed_outcome
 from ricky.agent.session import AgentSession
 from ricky.authority.compiler import ContractAuthorityCompiler
 from ricky.authority.store import AuthorityStore
@@ -67,14 +68,14 @@ def _test_only_guarded_capability(monkeypatch: pytest.MonkeyPatch) -> None:
     install_sandbox_runtime(monkeypatch)
 
 
-def _settings(tmp_path: Path, *, guarded: bool = False) -> RickySettings:
+def _settings(tmp_path: Path, *, guarded: bool = False, iterations: int = 3) -> RickySettings:
     background: dict[str, object] = {
         "exclude_capabilities": [],
         "confirmation_required_capabilities": [],
         "guardrail_required_capabilities": [],
         "execution": {
             "wall_clock_seconds": 30,
-            "iterations": 3,
+            "iterations": iterations,
             "max_completion_tokens_per_request": 256,
             "effect_calls": 0,
         },
@@ -370,6 +371,12 @@ class _ContractProvider:
 
     async def stream(self, request: CompletionRequest) -> AsyncIterator[StreamEvent]:
         self.requests.append(request)
+        if len(self.requests) == 1:
+            yield completed_outcome(
+                summary="Contract work complete.",
+                evidence=["The worker inspected the authorized contract tool surface."],
+            )
+            return
         yield MessageDone(message=Message.text("assistant", "Contract work complete."))
 
     async def aclose(self) -> None:
@@ -379,7 +386,7 @@ class _ContractProvider:
 async def test_compiled_task_capabilities_allow_worker_closure_without_effect_budget(
     tmp_path: Path,
 ) -> None:
-    settings = _settings(tmp_path)
+    settings = _settings(tmp_path, iterations=4)
     task = await _task(settings)
     conversation_id = f"conversation_{uuid4().hex}"
     runtime, compiler = await _compiler(settings, tmp_path, conversation_id=conversation_id)
@@ -403,6 +410,14 @@ async def test_compiled_task_capabilities_allow_worker_closure_without_effect_bu
                     role="assistant",
                     content=[ToolCallPart(id=f"close_{index}", name=name, args=args)],
                 )
+            elif index == 2:
+                yield completed_outcome(
+                    summary="Research findings verified and task closed.",
+                    evidence=[
+                        "complete_durable_task returned the task with its completion summary."
+                    ],
+                )
+                return
             else:
                 message = Message.text("assistant", "Research findings verified and task closed.")
             yield MessageDone(message=message)
@@ -785,7 +800,7 @@ async def test_background_runner_exposes_only_exact_contract_tools_and_rejects_d
             pinned_runtime=pinned,
         )
         assert run.outcome == "succeeded"
-        assert len(provider.requests) == 1
+        assert len(provider.requests) == 2
         assert {tool.name for tool in provider.requests[0].tools} == {
             "glob_search",
             "grep_search",

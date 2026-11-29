@@ -15,6 +15,7 @@ from typing import ClassVar
 import pytest
 from pydantic import BaseModel, ConfigDict
 
+from job_outcome_support import completed_outcome
 from ricky.agent import AgentLoop, AgentSession
 from ricky.agent.artifacts import SessionArtifactError, SessionArtifactStore
 from ricky.agent.events import (
@@ -558,6 +559,12 @@ async def test_job_loop_uses_same_offload_projection_and_bounded_transcript(
                     stop_reason="tool_calls",
                 )
             ],
+            [
+                completed_outcome(
+                    summary="File inspected.",
+                    evidence=["Read the large file and received its artifact reference."],
+                )
+            ],
             [_final()],
         ]
     )
@@ -589,8 +596,21 @@ async def test_job_loop_uses_same_offload_projection_and_bounded_transcript(
     assert body not in result.content
     artifact_root = Path(settings.user_data_dir) / "sessions" / run.session_id / "artifacts"
     stored_files = list(artifact_root.glob("artifact_*.txt"))
-    assert len(stored_files) == 1
-    assert body in stored_files[0].read_text(encoding="utf-8")
+    # Both the file result and the required outcome receipt exceed this fixture's
+    # deliberately tiny inline limit; each retains its own lossless artifact.
+    assert len(stored_files) == 2
+    assert body in (artifact_root / f"{result.artifact.id}.txt").read_text(encoding="utf-8")
+    outcome_result = next(
+        part
+        for message in provider.requests[2].messages
+        for part in message.content
+        if isinstance(part, ToolResultPart) and part.call_id == "call_task_outcome"
+    )
+    assert outcome_result.artifact is not None
+    assert outcome_result.artifact.id != result.artifact.id
+    assert "Task assessment recorded" in (
+        artifact_root / f"{outcome_result.artifact.id}.txt"
+    ).read_text(encoding="utf-8")
     transcript = Path(run.transcript_path or "").read_text(encoding="utf-8")
     assert body not in transcript
     records = [json.loads(line) for line in transcript.splitlines()]

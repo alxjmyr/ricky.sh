@@ -228,7 +228,11 @@ cache reuse never freezes memory, skills, policy, or time. Runtime data is not a
 to canonical session history or Claude Code's conversation replay digest.
 
 Memory reads validate scoped note freshness across runtimes and retain cached bodies
-only while file identity is unchanged. Tool-batch interruption preserves completed
+only while file identity is unchanged. Recall applies exact profile, slug, type, and
+tag filters before deterministic lexical ranking. Query-term coverage and field
+relevance precede recency; no-match queries do not fall back to unrelated recent
+notes. Ranking does not grant access or infer semantic equivalence.
+Tool-batch interruption preserves completed
 results and attached observations before repairing unresolved call occurrences;
 repeated provider call IDs do not identify the same occurrence. Token-exhausted
 responses retain partial evidence but do not establish turn or summary completion.
@@ -434,8 +438,9 @@ durable evidence shows nothing observable; otherwise it becomes `uncertain` or
   their external capability grant. It records a bounded, explicit model assessment
   (`completed`, `blocked`, or `uncertain`) and observed evidence, without granting
   external access or performing an effect. Any subsequent tool request invalidates
-  the report. For browser transaction-capable jobs, a missing current report is
-  uncertain, not successful. Runtime failures and unresolved external receipts take
+  the report. Every agent job, including named, scheduled, ad hoc, read-only, and
+  dry-run work, requires a current report; a missing report is uncertain. Runtime
+  failures, unresolved external receipts, and incomplete recurring-source accounting take
   precedence over a claimed completed task. Blocked reports map to failed executions;
   uncertain reports remain uncertain. Reports are audited through ordinary tool
   transcripts and terminal run records and remain model assessments, not merchant

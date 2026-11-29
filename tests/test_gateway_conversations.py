@@ -32,6 +32,7 @@ from gateway_conversation_support import (
     _settings,
     _tool,
 )
+from job_outcome_support import completed_outcome
 from ricky.authority.store import AuthorityStore
 from ricky.config import (
     BrowserSettings,
@@ -431,7 +432,16 @@ async def test_named_job_is_queued_once_and_foreground_returns_without_running_i
     from ricky.notifications.routes import RoutePolicy
     from ricky.notifications.service import NotificationService
 
-    worker = ScriptedProvider([[_answer("Here is your brief.")]])
+    worker = ScriptedProvider(
+        [
+            [
+                completed_outcome(
+                    summary="Brief prepared.", evidence=["The brief is ready to deliver."]
+                )
+            ],
+            [_answer("Here is your brief.")],
+        ]
+    )
     routes = RoutePolicy(settings, conversation_resolver=GatewayStore(settings))
     dispatcher = ExecutionDispatcher(
         settings,
@@ -449,7 +459,7 @@ async def test_named_job_is_queued_once_and_foreground_returns_without_running_i
     assert "Here is your brief." not in transport.sent[0].text
     assert "Here is your brief." in transport.sent[1].text
     assert len(provider.requests) == 1
-    assert len(worker.requests) == 1
+    assert len(worker.requests) == 2
     assert await dispatcher.worker_once(scope=_SCOPE) == []
     assert await messaging.deliver_once() == 0
 
@@ -1729,6 +1739,12 @@ async def test_browser_delegation_repairs_model_arguments_and_pins_scoped_resour
                         + ("created_pages" if popup_denied else "navigations")
                     ) in results
                 yield _answer(final_report)
+            elif not purchase and stage == 4:
+                assert "$12.34" in results
+                yield completed_outcome(
+                    summary=final_report,
+                    evidence=["The account snapshot shows Credit balance: $12.34."],
+                )
             else:
                 assert "$12.34" in results
                 yield _answer("$12.34")
@@ -1782,7 +1798,7 @@ async def test_browser_delegation_repairs_model_arguments_and_pins_scoped_resour
     run = await JobRunStore(settings).get(completed[0].run_id, scope=_SCOPE)
     assert run.final_message == final_report
     assert len(worker.requests) == (
-        9 if purchase and not denied else 8 if purchase else 5 if selection == "recover_id" else 4
+        9 if purchase and not denied else 8 if purchase else 6 if selection == "recover_id" else 5
     )
     if purchase:
         assert len(approvals) == (0 if budget_denied else 1)
@@ -1843,9 +1859,7 @@ async def test_catalog_commands_show_sources_without_a_model_turn(
     from ricky.notifications.store import NotificationStore
 
     assert result.response_outbox_id is not None
-    reply = await NotificationStore(settings).get_by_outbox(
-        result.response_outbox_id, scope=_SCOPE
-    )
+    reply = await NotificationStore(settings).get_by_outbox(result.response_outbox_id, scope=_SCOPE)
     for name in (
         "shipped [built-in]",
         "bundled/override [built-in]",
@@ -1889,8 +1903,6 @@ async def test_empty_catalog_commands(
     from ricky.notifications.store import NotificationStore
 
     assert result.response_outbox_id is not None
-    reply = await NotificationStore(settings).get_by_outbox(
-        result.response_outbox_id, scope=_SCOPE
-    )
+    reply = await NotificationStore(settings).get_by_outbox(result.response_outbox_id, scope=_SCOPE)
     assert expected in reply.request.body
     assert provider.requests == []

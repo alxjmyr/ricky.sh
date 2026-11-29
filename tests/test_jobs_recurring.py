@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue
 from typer.testing import CliRunner
 
 import ricky.durable_tasks.upgrade as durable_tasks_upgrade
+from job_outcome_support import reported_job_completion
 from ricky.agent.session import AgentSession
 from ricky.config import RickySettings
 from ricky.durable_tasks.store import (
@@ -170,6 +171,16 @@ def _calls(calls: list[tuple[str, dict[str, object]]], stage: int) -> MessageDon
 
 def _done(text: str = "Recurring run complete.") -> MessageDone:
     return MessageDone(message=Message.text("assistant", text))
+
+
+def _reported_done(
+    request: CompletionRequest, text: str = "Recurring run complete."
+) -> MessageDone:
+    return reported_job_completion(
+        request,
+        _done(text),
+        evidence=["Reviewed the supplied job context and preceding tool results."],
+    )
 
 
 def _visible_text(request: CompletionRequest) -> str:
@@ -685,7 +696,7 @@ def _stream_responder(request: CompletionRequest, stage: int) -> MessageDone:
             },
             stage,
         )
-    return _done()
+    return _reported_done(request)
 
 
 @pytest.mark.asyncio
@@ -714,7 +725,7 @@ item_limit = 10
     failed = await JobRunner(settings, project_root=tmp_path, stream_adapters=[adapter]).run(
         "delegate",
         profile_scope=SCOPE,
-        provider=DynamicProvider(lambda _request, _stage: _done("Skipped")),
+        provider=DynamicProvider(lambda request, _stage: _reported_done(request, "Skipped")),
     )
     assert failed.outcome == "failed"
     assert await JobRunStore(settings).cursor("personal/delegate", "eng", scope=SCOPE) == committed
@@ -734,6 +745,39 @@ item_limit = 10
     )
     assert partial.outcome == "failed"
     assert await JobRunStore(settings).cursor("personal/delegate", "eng", scope=SCOPE) == committed
+
+
+async def test_missing_outcome_report_preserves_unaccounted_stream_failure(tmp_path: Path) -> None:
+    _bundle(
+        tmp_path,
+        _base_bundle(
+            """[[stream_sources]]
+name = "eng"
+adapter = "slack_channel"
+channel_id = "C123"
+initial_lookback_hours = 24
+item_limit = 10
+"""
+        ),
+    )
+    settings = _settings(tmp_path)
+    runner = JobRunner(settings, project_root=tmp_path, stream_adapters=[FakeStreamAdapter()])
+    first = await runner.run(
+        "delegate", profile_scope=SCOPE, provider=DynamicProvider(_stream_responder)
+    )
+    assert first.outcome == "succeeded"
+    committed = await runner.store.cursor("personal/delegate", "eng", scope=SCOPE)
+    assert committed is not None
+
+    provider = DynamicProvider(lambda _request, _stage: _done("Skipped"))
+    failed = await runner.run("delegate", profile_scope=SCOPE, provider=provider)
+
+    assert failed.outcome == "failed"
+    assert failed.error is not None and "1 unaccounted candidate(s)" in failed.error
+    assert len(provider.requests) == 1
+    assert await runner.store.cursor("personal/delegate", "eng", scope=SCOPE) == committed
+    stored = await runner.store.get(failed.id, scope=SCOPE)
+    assert stored.outcome == "failed" and stored.error == failed.error
 
 
 def _task_responder(request: CompletionRequest, stage: int) -> MessageDone:
@@ -772,7 +816,7 @@ def _task_responder(request: CompletionRequest, stage: int) -> MessageDone:
         )
     if stage == 3:
         return _call("release_durable_task", {"task_id": task_id}, stage)
-    return _done("Task progressed across a fresh run.")
+    return _reported_done(request, "Task progressed across a fresh run.")
 
 
 @pytest.mark.asyncio
@@ -840,7 +884,7 @@ def _dry_task_responder(request: CompletionRequest, stage: int) -> MessageDone:
             },
             stage,
         )
-    return _done("Dry reasoning complete")
+    return _reported_done(request, "Dry reasoning complete")
 
 
 @pytest.mark.asyncio
@@ -1060,12 +1104,12 @@ allow_mutating = ["fake_effect"]
         ),
     )
 
-    def responder(_request: CompletionRequest, stage: int) -> MessageDone:
+    def responder(request: CompletionRequest, stage: int) -> MessageDone:
         if stage == 0:
             return _call("fake_effect", {"occurrence": "invalid"}, stage)
         if stage == 1:
             return _call("fake_effect", {"occurrence": "valid"}, stage)
-        return _done()
+        return _reported_done(request)
 
     settings = _settings(tmp_path)
     run = await JobRunner(settings, project_root=tmp_path).run(
@@ -1390,15 +1434,15 @@ allow_mutating = ["fake_effect"]
         ),
     )
 
-    def responder(_request: CompletionRequest, stage: int) -> MessageDone:
+    def responder(request: CompletionRequest, stage: int) -> MessageDone:
         if case == "corrected_invalid":
             if stage == 0:
                 return _call("fake_effect", {}, stage)
             if stage == 1:
                 return _call("fake_effect", {"occurrence": "corrected"}, stage)
-            return _done("All requested effects succeeded.")
+            return _reported_done(request, "All requested effects succeeded.")
         if stage:
-            return _done("All requested effects succeeded.")
+            return _reported_done(request, "All requested effects succeeded.")
         calls = {
             "performed_and_rejected": [
                 ("fake_effect", {"occurrence": "first"}),
@@ -1569,7 +1613,7 @@ allow_mutating = ["fake_effect"]
         ),
     )
 
-    def responder(_request: CompletionRequest, stage: int) -> MessageDone:
+    def responder(request: CompletionRequest, stage: int) -> MessageDone:
         if stage == 0:
             return _calls(
                 [
@@ -1578,7 +1622,7 @@ allow_mutating = ["fake_effect"]
                 ],
                 stage,
             )
-        return _done()
+        return _reported_done(request)
 
     settings = _settings(tmp_path)
     run = await JobRunner(settings, project_root=tmp_path).run(
@@ -1661,8 +1705,12 @@ allow_mutating = ["fake_effect"]
         ),
     )
 
-    def responder(_request: CompletionRequest, stage: int) -> MessageDone:
-        return _call("fake_effect", {"occurrence": "dry:1"}, stage) if stage == 0 else _done()
+    def responder(request: CompletionRequest, stage: int) -> MessageDone:
+        return (
+            _call("fake_effect", {"occurrence": "dry:1"}, stage)
+            if stage == 0
+            else _reported_done(request)
+        )
 
     settings = _settings(tmp_path)
     run = await JobRunner(settings, project_root=tmp_path).run(
@@ -1823,14 +1871,14 @@ allow_mutating = ["create_durable_task"]
             tools=["create_durable_task"],
         ),
     )
-    provider = DynamicProvider(lambda _request, _stage: _done())
+    provider = DynamicProvider(lambda request, _stage: _reported_done(request))
     run = asyncio.run(
         JobRunner(_settings(tmp_path), project_root=tmp_path).run(
             "delegate", profile_scope=SCOPE, provider=provider
         )
     )
     assert run.outcome == "succeeded"
-    assert len(provider.requests) == 1
+    assert len(provider.requests) == 2
 
 
 @pytest.mark.asyncio
@@ -1997,7 +2045,9 @@ async def test_model_change_preserves_prior_summary_context(
 ) -> None:
     _bundle(tmp_path, _base_bundle())
     settings = _settings(tmp_path)
-    first_provider = DynamicProvider(lambda _request, _stage: _done("Prior private summary"))
+    first_provider = DynamicProvider(
+        lambda request, _stage: _reported_done(request, "Prior private summary")
+    )
     first = await JobRunner(settings, project_root=tmp_path).run(
         "delegate", profile_scope=SCOPE, provider=first_provider
     )
@@ -2007,7 +2057,7 @@ async def test_model_change_preserves_prior_summary_context(
         _base_bundle().replace('model = "test-model"', 'model = "new-model"'),
         encoding="utf-8",
     )
-    next_provider = DynamicProvider(lambda _request, _stage: _done())
+    next_provider = DynamicProvider(lambda request, _stage: _reported_done(request))
     second = await JobRunner(settings, project_root=tmp_path).run(
         "delegate", profile_scope=SCOPE, provider=next_provider
     )
@@ -2030,7 +2080,9 @@ async def test_goal_change_requires_explicit_context_revision_and_can_preserve_h
     first = await JobRunner(settings, project_root=tmp_path).run(
         "delegate",
         profile_scope=SCOPE,
-        provider=DynamicProvider(lambda _request, _stage: _done("Prior conclusion")),
+        provider=DynamicProvider(
+            lambda request, _stage: _reported_done(request, "Prior conclusion")
+        ),
     )
     assert first.outcome == "succeeded"
     path = tmp_path / "user" / "profiles" / "personal" / "jobs" / "delegate" / "job.toml"
@@ -2040,14 +2092,14 @@ async def test_goal_change_requires_explicit_context_revision_and_can_preserve_h
     )
     path.write_text(changed, encoding="utf-8")
 
-    rejected_provider = DynamicProvider(lambda _request, _stage: _done())
+    rejected_provider = DynamicProvider(lambda request, _stage: _reported_done(request))
     with pytest.raises(ValueError, match="without a context decision"):
         await JobRunner(settings, project_root=tmp_path).run(
             "delegate", profile_scope=SCOPE, provider=rejected_provider
         )
     assert rejected_provider.requests == []
 
-    repeated_provider = DynamicProvider(lambda _request, _stage: _done())
+    repeated_provider = DynamicProvider(lambda request, _stage: _reported_done(request))
     with pytest.raises(ValueError, match="without a context decision"):
         await JobRunner(settings, project_root=tmp_path).run(
             "delegate", profile_scope=SCOPE, provider=repeated_provider
@@ -2063,7 +2115,7 @@ async def test_goal_change_requires_explicit_context_revision_and_can_preserve_h
     )
 
     path.write_text(changed + "[context]\nlineage = 1\nrevision = 2\n", encoding="utf-8")
-    preserving_provider = DynamicProvider(lambda _request, _stage: _done())
+    preserving_provider = DynamicProvider(lambda request, _stage: _reported_done(request))
     preserved = await JobRunner(settings, project_root=tmp_path).run(
         "delegate", profile_scope=SCOPE, provider=preserving_provider
     )
@@ -2080,7 +2132,9 @@ async def test_new_context_lineage_starts_fresh_without_erasing_job_history(
     first = await JobRunner(settings, project_root=tmp_path).run(
         "delegate",
         profile_scope=SCOPE,
-        provider=DynamicProvider(lambda _request, _stage: _done("Old lineage conclusion")),
+        provider=DynamicProvider(
+            lambda request, _stage: _reported_done(request, "Old lineage conclusion")
+        ),
     )
     path = tmp_path / "user" / "profiles" / "personal" / "jobs" / "delegate" / "job.toml"
     changed = _base_bundle().replace(
@@ -2088,7 +2142,7 @@ async def test_new_context_lineage_starts_fresh_without_erasing_job_history(
         "Perform the revised responsibility.",
     )
     path.write_text(changed + "[context]\nlineage = 2\nrevision = 1\n", encoding="utf-8")
-    provider = DynamicProvider(lambda _request, _stage: _done("Fresh conclusion"))
+    provider = DynamicProvider(lambda request, _stage: _reported_done(request, "Fresh conclusion"))
 
     fresh = await JobRunner(settings, project_root=tmp_path).run(
         "delegate", profile_scope=SCOPE, provider=provider
@@ -2107,13 +2161,17 @@ async def test_live_and_dry_run_context_lanes_are_isolated(tmp_path: Path) -> No
     live_first = await JobRunner(settings, project_root=tmp_path).run(
         "delegate",
         profile_scope=SCOPE,
-        provider=DynamicProvider(lambda _request, _stage: _done("Live-only conclusion")),
+        provider=DynamicProvider(
+            lambda request, _stage: _reported_done(request, "Live-only conclusion")
+        ),
     )
-    dry_provider = DynamicProvider(lambda _request, _stage: _done("Dry-only conclusion"))
+    dry_provider = DynamicProvider(
+        lambda request, _stage: _reported_done(request, "Dry-only conclusion")
+    )
     dry = await JobRunner(settings, project_root=tmp_path).run(
         "delegate", profile_scope=SCOPE, provider=dry_provider, dry_run=True
     )
-    live_provider = DynamicProvider(lambda _request, _stage: _done())
+    live_provider = DynamicProvider(lambda request, _stage: _reported_done(request))
     live_second = await JobRunner(settings, project_root=tmp_path).run(
         "delegate", profile_scope=SCOPE, provider=live_provider
     )

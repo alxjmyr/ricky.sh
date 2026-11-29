@@ -15,6 +15,7 @@ import pytest
 from PIL import Image
 
 from browser_support import FakeBrowserBackend, FakeBrowserPage, FakeBrowserSession, fake_executable
+from job_outcome_support import completed_outcome
 from ricky.browser.backend import (
     BackendBoundingBox,
     BackendTargetDescriptor,
@@ -95,9 +96,17 @@ class VerificationWorker:
             assert "Observation-only capture during a verification hold" in results[-1].content
             assert "not evidence of clearance" in results[-1].content
             name, args = "browser_hold_release", {"hold_id": ref("browser_hold")}
-        else:
+        elif self.step == 8:
             assert '"state":"released"' in text
             assert "Observation-only capture" not in results[-1].content
+            yield completed_outcome(
+                summary="Verification input released.",
+                evidence=[
+                    "The hold release returned released, followed by a fresh visual snapshot."
+                ],
+            )
+            return
+        else:
             yield MessageDone(message=Message.text("assistant", "Verification input released."))
             return
         yield MessageDone(
@@ -147,7 +156,7 @@ provider = "openrouter"
 model = "test-model"
 goal = "Inspect the challenge and release after observing it."
 [budget]
-iterations = 8
+iterations = 9
 effect_calls = 0
 [tools]
 allow = [
@@ -205,7 +214,7 @@ allow_masked_visual_observations = true
     scope = settings.resolve_profile_scope()
     run = await runner.run("personal/verify", profile_scope=scope, provider=worker)
     assert run.outcome == "succeeded", run
-    assert worker.step == 8
+    assert worker.step == 9
     assert len(page.holds) == 1 and page.holds[0].release_calls == 1
     assert page.closed
     assert run.effect_calls == 0

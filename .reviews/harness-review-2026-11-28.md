@@ -15,11 +15,25 @@ The fixed system template measured **8,332 characters**, including **2,815 chara
 
 Experiment with stable capability-specific sections while retaining general authority, evidence, and delegation guidance where needed. Compare non-browser and browser tasks for success, inappropriate handoffs, tokens, cache behavior, and latency. Removing one third of template characters does not establish one third lower total cost; catalogs, history, schemas, and cache reuse also matter.
 
-### O6 Improve memory relevance after fixing freshness
+### O6 Semantic retrieval and catalog relevance
 
-[Memory search](/home/alex/Developer/ricky.sh/src/ricky/memory/store.py:176) matches the entire query as a substring and ranks by update time. Multiword reordering can miss relevant notes, and a bounded type/slug-sorted catalog can systematically omit later entries.
+Evaluate misses where the query and relevant memory share no useful keywords,
+such as “airfare” versus “flights.” Compare the current ranked lexical search
+against semantic or hybrid retrieval using labeled paraphrases, irrelevant-note
+negatives, exact identifiers, and profile-isolation cases. Measure recall and
+answer correctness before adding an embedding service or production dependency.
 
-Start with tokenized lexical retrieval, weighting title/summary/tags, bounded excerpts, scope, and provenance. Evaluate recall@k and downstream answer correctness on labeled tasks before adding an embedding service or another production dependency. This is a retrieval proposal; changing query semantics needs compatibility review.
+Partial lexical matching also needs relevance evaluation. In the synthetic
+adversarial set, “what is it for quantum invoice?” retrieves a packing note through
+the shared word “it.” Retaining that ambiguous term protects queries such as
+“IT support,” but can admit incidental matches. The current scorer deliberately
+does not infer which meaning was intended. Evaluate coverage thresholds, corpus
+rarity weighting, or semantic retrieval on broader labels before changing that tradeoff.
+
+The bounded type/slug-sorted context catalog can omit later entries. Evaluate
+whether query-aware catalog selection improves discovery without making prompt
+prefixes unstable or hiding exact note identities. Large memory collections also
+need retrieval latency measurements before adopting a cached or persistent index.
 
 ### O7 Cache immutable metadata and measure tool loading tradeoffs
 
@@ -29,13 +43,17 @@ Measure startup/assembly phases and cache immutable schema or parsed-bundle data
 
 Turn-local schema loading adds model rounds on followups that need nonbaseline tools. Compare current loading, full exposure, and a bounded selection prototype using success, total tokens, cache usage, and latency. Sticky loading would revise an explicit architecture contract; it is an experiment proposal, not an approved implementation.
 
-### O8 Require evidence of task completion beyond clean termination
+### O8 Task-specific completion checks and research experiments
 
-[Job outcome classification](/home/alex/Developer/ricky.sh/src/ricky/jobs/outcome.py:93) returns success when a report is absent and not required. The [runner](/home/alex/Developer/ricky.sh/src/ricky/jobs/runner.py:1302) requires the report only for browser transaction-capable jobs. An ordinary agent job can therefore end in blocked/incomplete prose and still mechanically succeed if it never reports its outcome. This follows the current contract and is a proposed improvement, not a contract violation.
+A required model assessment is not independent proof that a user goal was met.
+Evaluate task-specific observable postconditions for research, documents, and
+other work, keeping execution termination, effect receipts, and goal completion
+distinct. Measure false-success rates and the additional model rounds needed;
+existing runtime, effect, and recurring-input checks remain authoritative.
 
-Define a uniform completion contract for unattended work: current explicit assessment plus observable task-specific postconditions where possible. Keep run termination, external-effect receipt, and user-goal completion separate. A model assessment alone is not verification. Measure false-success rate and extra rounds on blocked, no-op, research, and document tasks. This requires architecture approval.
-
-Existing isolated read-only workflow agent steps can also support experiments with parallel research and structured evidence handback. Test whether they improve complex-task completion before introducing another general-purpose agent hierarchy.
+Existing isolated read-only workflow agent steps can also support experiments
+with parallel research and structured evidence handback. Test whether they
+improve complex-task completion before introducing another agent hierarchy.
 
 ### O9 Simplify specific ownership and type boundaries
 

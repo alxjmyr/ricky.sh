@@ -12,6 +12,7 @@ from pathlib import Path
 
 from ricky.config import RickySettings, profile_data_path, user_data_path
 from ricky.memory.markdown import parse_note, serialize_note
+from ricky.memory.search import rank_notes
 from ricky.memory.types import (
     MemoryCatalogEntry,
     MemoryLoadError,
@@ -184,7 +185,6 @@ class MemoryStore:
 
         slug_filter = set(slugs) if slugs is not None else None
         tag_filter = {tag.casefold() for tag in tags or []}
-        needle = query.casefold() if query else None
         matches: list[MemoryNote] = []
         for note in self._notes.values():
             if note.profile not in selected_profiles:
@@ -196,11 +196,8 @@ class MemoryStore:
             note_tags = {tag.casefold() for tag in note.tags}
             if tag_filter and not tag_filter.issubset(note_tags):
                 continue
-            if needle is not None and needle not in _search_text(note):
-                continue
             matches.append(note)
-        matches.sort(key=lambda note: note.updated_at, reverse=True)
-        return matches[:limit]
+        return rank_notes(matches, query)[:limit]
 
     def write(self, note_input: MemoryNoteInput) -> MemoryNote:
         """Atomically create or fully replace one profile-qualified note."""
@@ -464,10 +461,6 @@ def _catalog_line(entry: MemoryCatalogEntry) -> str:
     if entry.related:
         details.append(f"related: {', '.join(entry.related)}")
     return f"- {' | '.join(details)}"
-
-
-def _search_text(note: MemoryNote) -> str:
-    return "\n".join([note.slug, note.title, note.summary, *note.tags, note.body]).casefold()
 
 
 def _notes_for_slug(

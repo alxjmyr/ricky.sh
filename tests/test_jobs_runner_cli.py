@@ -11,6 +11,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 from typer.testing import CliRunner
 
+from job_outcome_support import completed_outcome
 from ricky.config import RickySettings
 from ricky.interfaces.cli.app import app
 from ricky.jobs.lock import job_lock
@@ -77,7 +78,7 @@ class SlowProvider:
 
 class OrderedProvider(ScriptedProvider):
     def __init__(self, order: list[str], *, fail_close: bool = False) -> None:
-        super().__init__([[_done()]])
+        super().__init__(_successful_scripts())
         self.order = order
         self.fail_close = fail_close
 
@@ -186,20 +187,33 @@ def _done(text: str = "Final report.", *, usage: Usage | None = None) -> Message
     )
 
 
+def _successful_scripts(text: str = "Final report.") -> list[list[StreamEvent | BaseException]]:
+    return [
+        [
+            completed_outcome(
+                summary=text,
+                evidence=["Prepared the requested report from the supplied job context."],
+                usage=Usage(prompt_tokens=2, completion_tokens=1),
+            )
+        ],
+        [_done(text)],
+    ]
+
+
 @pytest.mark.asyncio
 async def test_named_job_runs_existing_loop_with_bounds_and_audit(tmp_path: Path) -> None:
     _bundle(tmp_path, tools=["read_file"])
     settings = _settings(tmp_path)
-    provider = ScriptedProvider([[_done()]])
+    provider = ScriptedProvider(_successful_scripts())
     run = await JobRunner(settings, project_root=tmp_path).run(
         "brief", profile_scope=SCOPE, provider=provider
     )
 
     assert run.outcome == "succeeded"
     assert run.final_message == "Final report."
-    assert (run.iterations, run.prompt_tokens, run.completion_tokens) == (1, 7, 3)
+    assert (run.iterations, run.prompt_tokens, run.completion_tokens) == (2, 9, 4)
     assert provider.closed
-    assert len(provider.requests) == 1
+    assert len(provider.requests) == 2
     request = provider.requests[0]
     assert request.max_tokens == 123
     assert [tool.name for tool in request.tools] == ["read_file", "report_task_outcome"]
@@ -232,7 +246,7 @@ async def test_named_job_persists_silent_result_notification_policy(tmp_path: Pa
     run = await JobRunner(settings, project_root=tmp_path).run(
         "brief",
         profile_scope=SCOPE,
-        provider=ScriptedProvider([[_done()]]),
+        provider=ScriptedProvider(_successful_scripts()),
     )
 
     assert run.outcome == "succeeded"
@@ -392,7 +406,7 @@ async def test_provider_and_transcript_failures_finish_runs(
 @pytest.mark.asyncio
 async def test_ad_hoc_runs_have_no_identity_or_named_lock(tmp_path: Path) -> None:
     (tmp_path / "pyproject.toml").write_text("[project]\nname='jobs-test'\n")
-    provider = ScriptedProvider([[_done("Once.")]])
+    provider = ScriptedProvider(_successful_scripts("Once."))
     run = await JobRunner(_settings(tmp_path), project_root=tmp_path).once(
         "One report", profile_scope=SCOPE, provider=provider
     )
@@ -405,8 +419,8 @@ async def test_each_run_has_fresh_session_and_no_prior_transcript(tmp_path: Path
     _bundle(tmp_path)
     settings = _settings(tmp_path)
     runner = JobRunner(settings, project_root=tmp_path)
-    first_provider = ScriptedProvider([[_done("First result")]])
-    second_provider = ScriptedProvider([[_done("Second result")]])
+    first_provider = ScriptedProvider(_successful_scripts("First result"))
+    second_provider = ScriptedProvider(_successful_scripts("Second result"))
     first = await runner.run("brief", profile_scope=SCOPE, provider=first_provider)
     second = await runner.run("brief", profile_scope=SCOPE, provider=second_provider)
 
@@ -462,10 +476,10 @@ async def test_completed_transcript_retention_never_targets_live_runs(tmp_path: 
     )
     runner = JobRunner(settings, project_root=tmp_path)
     first = await runner.run(
-        "brief", profile_scope=SCOPE, provider=ScriptedProvider([[_done("First")]])
+        "brief", profile_scope=SCOPE, provider=ScriptedProvider(_successful_scripts("First"))
     )
     second = await runner.run(
-        "brief", profile_scope=SCOPE, provider=ScriptedProvider([[_done("Second")]])
+        "brief", profile_scope=SCOPE, provider=ScriptedProvider(_successful_scripts("Second"))
     )
 
     assert first.transcript_path is not None
@@ -482,7 +496,7 @@ def test_cli_run_history_and_report(tmp_path: Path, monkeypatch) -> None:
     providers: list[ScriptedProvider] = []
 
     def provider_factory(*_args, **_kwargs):
-        provider = ScriptedProvider([[_done("CLI report.")]])
+        provider = ScriptedProvider(_successful_scripts("CLI report."))
         providers.append(provider)
         return provider
 
@@ -522,7 +536,7 @@ def test_provider_free_cli_list_show_validate_history(tmp_path: Path, monkeypatc
 async def test_job_transcript_keeps_expanded_context_event(tmp_path: Path) -> None:
     _bundle(tmp_path, tools=["read_file"])
     settings = _settings(tmp_path)
-    provider = ScriptedProvider([[_done("Unchanged result.")]])
+    provider = ScriptedProvider(_successful_scripts("Unchanged result."))
 
     run = await JobRunner(settings, project_root=tmp_path).run(
         "brief", profile_scope=SCOPE, provider=provider

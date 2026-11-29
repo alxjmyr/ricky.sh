@@ -25,6 +25,14 @@ owns bounded output capture and joined process-group cleanup. Integration tool
 suites cover body ranges, continuation cursors, and joined Gmail fan-out failures.
 The existing installed-wheel smoke in `test_upgrade_release_drill.py` checks the
 standalone file worker from the installed package, without another release fixture.
+`test_job_outcome.py` requires evidence reports for named, scheduled, ad hoc, and
+dry-run agent jobs and retains uncertain/blocked outcome precedence. Success
+fixtures explicitly emit reports through `job_outcome_support.py`; scripted
+providers do not synthesize reports for missing evidence.
+`test_memory_search.py` owns labeled synthetic retrieval cases, query coverage,
+metadata weighting, whole-word Unicode handling, exact filters, and stable ties.
+These acceptance cases do not establish production task-completion improvements
+or semantic retrieval quality.
 
 See [the development guide](../docs/development.md#run-tests-locally) for local
 commands. `uv run pytest` includes every lane. The core lane excludes only real

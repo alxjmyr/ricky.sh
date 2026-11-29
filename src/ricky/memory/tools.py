@@ -55,8 +55,9 @@ class ForgetParams(_Params):
 class RecallTool:
     name: ClassVar[str] = "recall"
     description: ClassVar[str] = (
-        "Read full persistent memory notes by keyword, selected accessible profiles, "
-        "type, tags, or slug. Recall a note before relying on it or replacing it."
+        "Read full persistent memory notes ranked by keyword coverage and metadata relevance. "
+        "Partial keyword matches can appear. Use slugs for exact note IDs; filter by accessible "
+        "profiles, type, or tags. Recall a note before relying on it or replacing it."
     )
     Params: ClassVar[type[BaseModel]] = RecallParams
     risk: ClassVar[Risk] = "read_only"

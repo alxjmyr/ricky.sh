@@ -38,9 +38,25 @@ What do you remember about Northwind?
 ```
 
 Ricky receives a bounded index from only the profiles in the session scope. It loads full note
-bodies with the read-only `recall` tool when they are relevant. Recall uses deterministic keyword,
-slug, type, profile, and tag matching. It does not use an embedding service or send the complete
-memory store to a third party for retrieval.
+bodies with the read-only `recall` tool when they are relevant. Keyword search matches whole
+words regardless of order or case and normalizes Unicode compatibility forms. Punctuation
+separates words; internal apostrophes stay with their word, and common English possessive and
+contraction endings are removed. Notes matching more query words rank first; titles, slugs,
+summaries, and tags then rank above incidental body mentions. Recency breaks relevance ties.
+Repeating a word does not raise its score.
+
+Common English function words such as “the,” “is,” and “for” are ignored when other query words
+remain. Ambiguous terms such as “May,” “Will,” “US,” and “IT” remain searchable in any letter case.
+A query consisting only of function words searches those words. Partial matches can
+appear, including incidental uses of ambiguous words, so check the returned evidence;
+use concise keywords to narrow a question. Search does
+not expand synonyms, stem words, or infer meaning. It does not use an embedding service or send
+the complete memory store to a third party for retrieval.
+
+The `slugs`, `type`, `profiles`, and `tags` filters remain exact (tags ignore case). Use `slugs`
+for exact note IDs; a keyword query can also return related notes. With no query, recall lists
+the most recently updated notes within those filters. A query with no matching words returns
+no notes, rather than falling back to recent notes.
 
 Catalog and recall reads refresh changed notes from other runtimes, so a resident chat
 can observe a job's updates without restarting. Unchanged note bodies remain cached.

@@ -113,6 +113,7 @@ async def test_recall_filters_and_bounds_output(tmp_path: Path) -> None:
         ctx,
     )
     missing = await registry.dispatch("recall", {"slugs": ["missing"]}, ctx)
+    no_keyword_match = await registry.dispatch("recall", {"query": "press"}, ctx)
     shared_only = await registry.dispatch("recall", {"profiles": ["shared"]}, ctx)
     both_profiles = await registry.dispatch(
         "recall", {"profiles": ["shared", "personal"], "limit": 5}, ctx
@@ -128,6 +129,8 @@ async def test_recall_filters_and_bounds_output(tmp_path: Path) -> None:
     assert "id: personal/person-jane" in result.content
     assert "Jane prefers espresso" in result.content
     assert missing.content == "[no matching notes]"
+    assert no_keyword_match.content == "[no matching notes]"
+    assert not no_keyword_match.is_error
     assert "shared/org-acme" in shared_only.content
     assert "personal/person-jane" not in shared_only.content
     assert "shared/org-acme" in both_profiles.content

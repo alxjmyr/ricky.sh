@@ -10,7 +10,7 @@ from ricky.config import RickySettings
 from ricky.jobs.outcome import ReportTaskOutcomeTool, TaskOutcomeReport
 from ricky.jobs.runner import JobRunner
 from ricky.jobs.store import JobRunStore
-from ricky.llm import Message, MessageDone, ToolCallPart
+from ricky.llm import Message, MessageDone, TextPart, ToolCallPart
 from ricky.tools import Tool, ToolContext
 from ricky.tools.testing import assert_tool_contract
 from test_jobs_runner_cli import SCOPE, ScriptedProvider, _bundle, _done, _settings
@@ -122,3 +122,32 @@ async def test_job_persists_explicit_outcome_even_when_final_prose_claims_succes
     assert run.error is not None and "Result not confirmed" in run.error
     stored = await JobRunStore(settings).get(run.id, scope=SCOPE)
     assert stored.outcome == expected
+
+
+@pytest.mark.parametrize("mode", ["once", "named", "schedule", "dry_run"])
+async def test_non_browser_job_without_report_is_uncertain(tmp_path, mode):
+    _bundle(tmp_path)
+    settings = _settings(tmp_path)
+    provider = ScriptedProvider([[_done("Research complete.")]])
+    runner = JobRunner(settings, project_root=tmp_path)
+    if mode == "once":
+        run = await runner.once("Research the topic", profile_scope=SCOPE, provider=provider)
+    else:
+        run = await runner.run(
+            "brief",
+            profile_scope=SCOPE,
+            provider=provider,
+            dry_run=mode == "dry_run",
+            trigger="schedule" if mode == "schedule" else "manual",
+        )
+    assert run.outcome == "uncertain"
+    assert run.error == "task ended without a current explicit outcome report"
+    assert len(provider.requests) == 1
+    instructions = "\n".join(
+        part.text
+        for message in provider.requests[0].messages
+        for part in message.content
+        if isinstance(part, TextPart)
+    )
+    assert "required for every agent job" in instructions
+    assert (await JobRunStore(settings).get(run.id, scope=SCOPE)).outcome == "uncertain"

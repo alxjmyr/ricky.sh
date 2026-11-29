@@ -1298,23 +1298,14 @@ class JobRunner:
                         profile_scope=live.profile_scope,
                         observed=observed,
                     )
-                if outcome == "succeeded" and workflow_plan is None:
-                    outcome, error = observed.task_outcome.outcome(
-                        required=bool(
-                            {"browser_commit", "browser_coordinate_commit"} & set(spec.tools.allow)
-                        )
-                        or any(
-                            attempt.tool_name in {"browser_commit", "browser_coordinate_commit"}
-                            and attempt.disposition == "performed"
-                            for attempt in observed.external_effect_attempts
-                        )
-                    )
                 if outcome == "succeeded" and batches:
                     try:
                         await self.store.verify_run_accounting(live.id, scope=live.profile_scope)
                     except Exception as exc:
                         outcome = "failed"
                         error = str(exc)[:MAX_RUN_ERROR_CHARS]
+                if outcome == "succeeded" and workflow_plan is None:
+                    outcome, error = observed.task_outcome.outcome(required=True)
                 if outcome == "succeeded" and not live.dry_run and loaded is not None:
                     await self._escalate_blocked(live, loaded, runtime, batches)
         except asyncio.CancelledError:
